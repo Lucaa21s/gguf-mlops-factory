@@ -12,6 +12,7 @@ from gguf_mlops_factory.core.logging import setup_logging
 from gguf_mlops_factory.evolution.benchmark import run_empirical_benchmark
 from gguf_mlops_factory.features.orchestrator import PipelineConfig, PipelineOrchestrator
 from gguf_mlops_factory.features.preflight import run_preflight
+from gguf_mlops_factory.features.quality import evaluate_quant_quality
 
 app = typer.Typer(
     name="gguf-mlops-factory",
@@ -151,7 +152,8 @@ def cmd_serve(
     host: Annotated[str, typer.Option("--host", help="Bind host address.")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port", help="Bind port (0 = auto-assign).")] = 0,
     ctx_size: Annotated[
-        int, typer.Option("--ctx-size", "-c", help="Context size (0 = native model max).")
+        int,
+        typer.Option("--ctx-size", "-c", help="Context size (0 = native model max)."),
     ] = 0,
     fit: Annotated[
         bool,
@@ -225,4 +227,54 @@ def cmd_serve(
         )
     except AppError as exc:
         console.print(f"[bold red]Serve Failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+@app.command("eval-quality")
+def cmd_eval_quality(
+    base_model: Annotated[
+        Path,
+        typer.Option("--base-model", help="Path to BF16/F16 baseline GGUF."),
+    ],
+    model: Annotated[
+        Path,
+        typer.Option("--model", "-m", help="Path to quantized GGUF to evaluate."),
+    ],
+    eval_file: Annotated[
+        Path,
+        typer.Option("--eval-file", "-f", help="Path to evaluation corpus text file."),
+    ],
+    name: Annotated[str, typer.Option("--name", help="Model display name for quality log.")],
+    quant_type: Annotated[str, typer.Option("--quant-type", help="Quantization label.")] = "Q4_K_M",
+    ctx_size: Annotated[int, typer.Option("--ctx-size", "-c", help="Eval context size.")] = 512,
+    chunks: Annotated[
+        int | None,
+        typer.Option("--chunks", help="Optional limit on evaluation chunks."),
+    ] = None,
+    warn_kld: Annotated[
+        float,
+        typer.Option("--warn-kld", help="Mean KLD threshold for warning status."),
+    ] = 0.05,
+    max_kld: Annotated[
+        float,
+        typer.Option("--max-kld", help="Mean KLD threshold for fail status."),
+    ] = 0.10,
+) -> None:
+    try:
+        entry = evaluate_quant_quality(
+            base_gguf=base_model,
+            quant_gguf=model,
+            eval_file=eval_file,
+            model_name=name,
+            quant_type=quant_type,
+            ctx_size=ctx_size,
+            chunks=chunks,
+            warn_kld=warn_kld,
+            max_kld=max_kld,
+        )
+        console.print(
+            f"[bold green]Quality Eval ({entry['status'].upper()}):[/bold green] "
+            f"PPL={entry['ppl']} | Mean KLD={entry['mean_kld']} | "
+            f"Same Top-P={entry['same_top_p_pct']}% -> {settings.evals_dir / 'quality.json'}"
+        )
+    except AppError as exc:
+        console.print(f"[bold red]Quality Eval Failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc

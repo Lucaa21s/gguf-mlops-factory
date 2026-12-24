@@ -19,6 +19,8 @@ def generate_imatrix(
     model_gguf: Path,
     calibration_file: Path,
     model_slug: str,
+    dkl_probe: bool = False,
+    probe_chunks: int | None = None,
 ) -> Path:
     if not model_gguf.exists():
         raise PipelineError(f"Base GGUF file not found for imatrix: {model_gguf}")
@@ -41,11 +43,14 @@ def generate_imatrix(
         out_imatrix=out_imatrix,
         ctx_size=ctx_size,
         n_gpu_layers=n_gpu_layers,
+        dkl_probe=dkl_probe,
+        probe_chunks=probe_chunks,
     )
     logger.info(
         "imatrix_generated",
         imatrix_path=str(result_path),
         ctx_size=ctx_size,
         n_gpu_layers=n_gpu_layers,
+        dkl_probe=dkl_probe,
     )
     return result_path

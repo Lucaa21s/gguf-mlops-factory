@@ -10,6 +10,9 @@ import pytest
 from gguf_mlops_factory.adapters.hf_hub import HfHubAdapter
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
+from gguf_mlops_factory.core.exceptions import AdapterError
+from gguf_mlops_factory.features.quality import parse_perplexity_output
+from gguf_mlops_factory.features.quantizer import SUPPORTED_QUANTS, QuantRecipe, quantize_model
 
 
 def test_toolchain_discovery_real() -> None:
@@ -104,7 +107,9 @@ def test_build_serve_command_draft_model_and_overrides(
     assert cmd[cmd.index("--mmproj") + 1] == str(mmproj_path)
 
 
-def test_serve_enables_default_disk_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_serve_enables_default_disk_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     adapter = LlamaCppAdapter()
     server_bin = tmp_path / "llama-server.exe"
     server_bin.write_bytes(b"")
@@ -147,3 +152,138 @@ def test_run_bench_modern_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert called_cmd[called_cmd.index("-ctv") + 1] == "q8_0"
     assert called_cmd[called_cmd.index("-t") + 1] == str(settings.CPU_THREADS)
     assert called_cmd[called_cmd.index("-o") + 1] == "json"
+
+
+def test_compute_imatrix_dkl_probe_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = LlamaCppAdapter()
+    imatrix_bin = tmp_path / "llama-imatrix.exe"
+    imatrix_bin.write_bytes(b"")
+    monkeypatch.setattr(adapter, "_find_binary", lambda name: imatrix_bin)
+    mock_run = MagicMock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    adapter.compute_imatrix(
+        model_gguf=tmp_path / "base.gguf",
+        calibration_file=tmp_path / "cal.txt",
+        out_imatrix=tmp_path / "out.imatrix",
+        dkl_probe=True,
+        probe_chunks=3,
+    )
+
+    called_cmd: list[str] = mock_run.call_args.args[0]
+    assert "--dkl-probe" in called_cmd
+    assert called_cmd[called_cmd.index("--probe-chunks") + 1] == "3"
+
+
+def test_quantize_modern_flags_and_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = LlamaCppAdapter()
+    quant_bin = tmp_path / "llama-quantize.exe"
+    quant_bin.write_bytes(b"")
+    monkeypatch.setattr(adapter, "_find_binary", lambda name: quant_bin)
+    mock_run = MagicMock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    with pytest.raises(AdapterError, match="cannot be used together"):
+        adapter.quantize(
+            input_gguf=tmp_path / "base.gguf",
+            output_gguf=tmp_path / "out.gguf",
+            quant_type="Q4_K_M",
+            target_bpw=4.5,
+            target_size="4G",
+        )
+
+    adapter.quantize(
+        input_gguf=tmp_path / "base.gguf",
+        output_gguf=tmp_path / "out.gguf",
+        quant_type="IQ4_XS",
+        imatrix_path=tmp_path / "model.imatrix",
+        tensor_types=["attn_q=q8_0"],
+        tensor_type_file=tmp_path / "types.txt",
+        token_embedding_type="Q6_K",
+        output_tensor_type="Q8_0",
+        target_bpw=4.6,
+        target_scoring="measured",
+        target_exclude=["IQ1_S"],
+        state_file=tmp_path / "run.bpw_state",
+        max_buffer_size_mib=4096,
+        dry_run=True,
+    )
+
+    cmd: list[str] = mock_run.call_args.args[0]
+    assert cmd[cmd.index("--tensor-type") + 1] == "attn_q=q8_0"
+    assert cmd[cmd.index("--tensor-type-file") + 1] == str(tmp_path / "types.txt")
+    assert cmd[cmd.index("--token-embedding-type") + 1] == "Q6_K"
+    assert cmd[cmd.index("--output-tensor-type") + 1] == "Q8_0"
+    assert cmd[cmd.index("--target-bpw") + 1] == "4.6"
+    assert cmd[cmd.index("--target-scoring") + 1] == "measured"
+    assert cmd[cmd.index("--target-exclude") + 1] == "IQ1_S"
+    assert cmd[cmd.index("--state-file") + 1] == str(tmp_path / "run.bpw_state")
+    assert cmd[cmd.index("--max-buffer-size") + 1] == "4096"
+    assert "--dry-run" in cmd
+
+
+def test_run_perplexity_and_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = LlamaCppAdapter()
+    ppl_bin = tmp_path / "llama-perplexity.exe"
+    ppl_bin.write_bytes(b"")
+    monkeypatch.setattr(adapter, "_find_binary", lambda name: ppl_bin)
+    sample = "Final estimate: PPL = 7.4321 +/- 0.1\nMean KLD: 0.02345\nSame top p: 96.81 %\n"
+    mock_run = MagicMock(
+        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout=sample, stderr="")
+    )
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    logits = tmp_path / "base.logits"
+    adapter.run_perplexity(
+        model_gguf=tmp_path / "base.gguf",
+        eval_file=tmp_path / "eval.txt",
+        save_all_logits=logits,
+    )
+    base_cmd: list[str] = mock_run.call_args.args[0]
+    assert base_cmd[base_cmd.index("--save-all-logits") + 1] == str(logits)
+
+    out = adapter.run_perplexity(
+        model_gguf=tmp_path / "q4.gguf",
+        eval_file=tmp_path / "eval.txt",
+        kl_divergence_base=logits,
+    )
+    kld_cmd: list[str] = mock_run.call_args.args[0]
+    assert "--kl-divergence" in kld_cmd
+    assert kld_cmd[kld_cmd.index("--kl-divergence-base") + 1] == str(logits)
+
+    ppl, mean_kld, same_top_p = parse_perplexity_output(out)
+    assert ppl == pytest.approx(7.4321)
+    assert mean_kld == pytest.approx(0.02345)
+    assert same_top_p == pytest.approx(96.81)
+
+
+def test_quantizer_supports_modern_iquants_and_recipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert "IQ3_XS" in SUPPORTED_QUANTS
+    assert "IQ4_NL" in SUPPORTED_QUANTS
+
+    base_gguf = tmp_path / "base.gguf"
+    base_gguf.write_bytes(b"bf16")
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+
+    captured: dict[str, object] = {}
+
+    def fake_quantize(self: LlamaCppAdapter, **kwargs: object) -> Path:
+        captured.update(kwargs)
+        return Path(str(kwargs["output_gguf"]))
+
+    monkeypatch.setattr(LlamaCppAdapter, "ensure_built", lambda self: tmp_path)
+    monkeypatch.setattr(LlamaCppAdapter, "quantize", fake_quantize)
+
+    recipe = QuantRecipe(target_bpw=4.5, target_scoring="auto", max_buffer_size_mib=2048)
+    quantize_model(base_gguf=base_gguf, model_slug="demo", quant_types=["IQ4_NL"], recipe=recipe)
+
+    assert captured["target_bpw"] == 4.5
+    assert captured["target_scoring"] == "auto"
+    assert captured["max_buffer_size_mib"] == 2048
+    assert str(captured["state_file"]).endswith("demo-IQ4_NL.bpw_state")
