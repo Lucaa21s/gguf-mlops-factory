@@ -402,7 +402,7 @@ class LlamaCppAdapter:
         model_gguf: Path,
         eval_file: Path,
         ctx_size: int = 512,
-        n_gpu_layers: int = 99,
+        n_gpu_layers: int | None = None,
         save_all_logits: Path | None = None,
         kl_divergence_base: Path | None = None,
         chunks: int | None = None,
@@ -419,11 +419,11 @@ class LlamaCppAdapter:
             str(eval_file),
             "-c",
             str(ctx_size),
-            "-ngl",
-            str(n_gpu_layers),
             "-t",
             str(settings.CPU_THREADS),
         ]
+        if n_gpu_layers is not None:
+            cmd.extend(["-ngl", str(n_gpu_layers)])
         if chunks is not None:
             cmd.extend(["--chunks", str(chunks)])
         if save_all_logits is not None:
