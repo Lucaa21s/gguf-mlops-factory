@@ -1,0 +1,32 @@
+[
+  {
+    "timestamp": "2026-12-24T20:27:56.392915+00:00",
+    "model_name": "Qwen2.5-3B-Instruct",
+    "quant_type": "Q8_0",
+    "model_path": "outputs\\Qwen2.5-3B-Instruct\\Qwen2.5-3B-Instruct-Q8_0.gguf",
+    "ppl": null,
+    "mean_kld": 0.001272,
+    "same_top_p_pct": null,
+    "status": "pass"
+  },
+  {
+    "timestamp": "2026-12-24T20:32:14.508063+00:00",
+    "model_name": "Qwen2.5-3B-Instruct",
+    "quant_type": "Q8_0",
+    "model_path": "outputs\\Qwen2.5-3B-Instruct\\Qwen2.5-3B-Instruct-Q8_0.gguf",
+    "ppl": null,
+    "mean_kld": 0.001272,
+    "same_top_p_pct": 98.235,
+    "status": "pass"
+  },
+  {
+    "timestamp": "2026-12-24T20:33:11.929886+00:00",
+    "model_name": "Qwen2.5-3B-Instruct",
+    "quant_type": "Q8_0",
+    "model_path": "outputs\\Qwen2.5-3B-Instruct\\Qwen2.5-3B-Instruct-Q8_0.gguf",
+    "ppl": null,
+    "mean_kld": 0.001272,
+    "same_top_p_pct": 98.235,
+    "status": "pass"
+  }
+]
