@@ -430,3 +430,46 @@ def test_compute_imatrix_modern_flags(
     assert cmd[cmd.index("--in-file") + 1] == f"{prev_a},{prev_b}"
     assert "--nextn" in cmd
     assert "--show-statistics" in cmd
+def test_extra_official_tool_wrappers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = LlamaCppAdapter()
+    fake_bin = tmp_path / "tool.exe"
+    fake_bin.write_bytes(b"")
+    monkeypatch.setattr(adapter, "_find_binary", lambda name: fake_bin)
+    mock_run = MagicMock(
+        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="ok", stderr="")
+    )
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    model = tmp_path / "m.gguf"
+    adapter.fit_params(model, ctx_size=0, fit_target=512, fit_ctx=4096)
+    assert "--fit-target" in mock_run.call_args.args[0]
+
+    adapter.run_batched_bench(model, n_pp=256, n_tg=64, n_pl="1,2")
+    assert mock_run.call_args.args[0][mock_run.call_args.args[0].index("-npl") + 1] == "1,2"
+
+    adapter.split_gguf(model, tmp_path / "shard", split_max_size="2G", no_tensor_first_split=True)
+    assert "--split" in mock_run.call_args.args[0]
+    assert "--no-tensor-first-split" in mock_run.call_args.args[0]
+
+    adapter.merge_gguf(tmp_path / "shard-00001.gguf", tmp_path / "merged.gguf")
+    assert "--merge" in mock_run.call_args.args[0]
+
+    adapter.run_cli(model, prompt="hi")
+    assert "-st" in mock_run.call_args.args[0]
+
+    adapter.run_completion(model, prompt="hi")
+    assert "--no-conversation" in mock_run.call_args.args[0]
+
+    lora = tmp_path / "a.gguf"
+    adapter.export_lora(model, [(lora, 0.75)], tmp_path / "out.gguf")
+    lcmd: list[str] = mock_run.call_args.args[0]
+    assert "--lora-scaled" in lcmd
+    assert lcmd[lcmd.index("--lora-scaled") + 2] == "0.75"
+
+    adapter.generate_cvector(
+        model, tmp_path / "pos.txt", tmp_path / "neg.txt", tmp_path / "cv.gguf"
+    )
+    assert "--positive-file" in mock_run.call_args.args[0]
+    assert "--negative-file" in mock_run.call_args.args[0]
