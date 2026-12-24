@@ -1,6 +1,6 @@
 # gguf-mlops-factory
 
-Fábrica MLOps nativa em **Windows 11 + CUDA (`sm_86`)** para conversão, calibração cirúrgica com matriz de importância (`imatrix`), quantização multi-bit (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`), empacotamento verificável (`SHA-256`), benchmark empírico e serving em modo roteador com **`ggml-org/llama.cpp` 1.2.0-dev (`47bde17`)**.
+Fábrica MLOps nativa em **Windows 11 + CUDA (`sm_86`)** alinhada ao **`ggml-org/llama.cpp` 1.2.0-dev (`47bde17`)** para compilação incremental, conversão HF → GGUF, calibração com `imatrix` GGUF (`--parse-special` / `--dkl-probe`), quantização dinâmica (`--target-bpw` / `--tensor-type` / I-quants), validação empírica de qualidade (`PPL` + `Mean KLD`), benchmark e serving em modo roteador.
 
 ---
 
@@ -11,7 +11,7 @@ Fábrica MLOps nativa em **Windows 11 + CUDA (`sm_86`)** para conversão, calibr
 - **Hardware Alvo:**
   - **GPU:** NVIDIA GeForce RTX 3060 (12 GB VRAM, arquitetura Ampere `sm_86`) + CUDA Toolkit.
   - **CPU / RAM:** AMD Ryzen 7 5700X (16 threads) + 16 GB RAM (guarda de segurança padrão: `>= 8.0 GB` livres).
-- **Ferramentas Nativas:** `git`, `cmake` e compilador MSVC (`cl.exe` / `nvcc.exe`) disponíveis no ambiente.
+- **Ferramentas Nativas:** `git`, `cmake`, `nvcc`, `ninja` e compilador MSVC (`cl.exe` via Developer Command Prompt / `VsDevCmd.bat -arch=x64 -host_arch=x64`).
 
 ---
 
@@ -27,7 +27,7 @@ Fábrica MLOps nativa em **Windows 11 + CUDA (`sm_86`)** para conversão, calibr
    uv sync
    ```
 
-3. Valide o gate completo de qualidade (`ruff`, `mypy --strict` e `pytest`):
+3. Valide o gate completo de qualidade (`ruff`, `mypy --strict` e `pytest` — `23 passed`):
    ```powershell
    uv run poe check
    ```
@@ -41,16 +41,20 @@ Verifica telemetria real da GPU (`nvidia-smi`), memória física livre (`Win32_O
 ```powershell
 uv run gguf-mlops-factory preflight
 ```
-*(Para rodar sem bloquear quando a RAM livre estiver abaixo de 8.0 GB, utilize `--no-enforce-ram-guard`.)*
+*(Use `--no-enforce-ram-guard` se a RAM livre estiver abaixo de 8.0 GB.)*
 
-### 2. Compilação Nativa do `llama.cpp` com CUDA (`build-toolchain`)
-Clona `ggml-org/llama.cpp` em `external/llama.cpp` e compila os binários nativos (`llama-quantize.exe`, `llama-imatrix.exe`, `llama-bench.exe`, `llama-server.exe`) para `sm_86`:
+### 2. Compilação Nativa e Incremental do `llama.cpp` (`build-toolchain`) — Papel 1
+Verifica todos os 5 binários essenciais (`llama-server.exe`, `llama-quantize.exe`, `llama-imatrix.exe`, `llama-perplexity.exe`, `llama-bench.exe`), valida `nvcc`/`cl.exe` no Windows e compila com `-DGGML_NATIVE=ON -DGGML_CUDA_FA_QUANTS=f16,q8_0,q4_0 -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_CURL=OFF`:
 ```powershell
 uv run gguf-mlops-factory build-toolchain
+uv run gguf-mlops-factory build-toolchain --update            # git pull --ff-only + build incremental
+uv run gguf-mlops-factory build-toolchain --fa-all-quants     # FlashAttention para todos os tipos de KV
+uv run gguf-mlops-factory build-toolchain --fa-quants f16,q8_0,q4_0
+uv run gguf-mlops-factory build-toolchain --force             # rebuild completo do zero
 ```
 
-### 3. Execução Completa do Pipeline de 7 Estágios (`run`)
-Executa aquisição, conversão para GGUF (`bf16` + `mmproj` automático em modelos multimodais), corpus de calibração, cálculo de `.imatrix`, quantização multi-bit e empacotamento `SHA256SUMS.json` com retomada automática por checkpoints:
+### 3. Execução Completa do Pipeline (`run`) — Papéis 2, 3 e 4
+Executa aquisição, conversão HF → GGUF (`ConversionOptions` com `--use-temp-file` padrão, suporte a `--fp8-as-q8`, `--fuse-qkv`, `--fuse-gate-up-exps`, `--target-model-dir`, `--sentence-transformers-dense-modules`, `--split-max-size`, `--metadata`, `--no-mtp`, `--no-ple`, `--remote` e `--dry-run`), calibração `imatrix` em formato GGUF (`.imatrix.gguf`, `--parse-special` ativo e suporte a `--dkl-probe` / `--probe-chunks` / `--in-file` / `--no-ppl`), quantização multi-bit (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ3_XXS`, `IQ3_XS`, `IQ3_M`, `IQ4_NL`, `IQ4_XS` via `QuantRecipe` com `--target-bpw`, `--target-size`, `--target-scoring`, `--tensor-type`, `--tensor-type-file`, `.bpw_state` e `--max-buffer-size 4096`) e empacotamento `SHA256SUMS.json`:
 ```powershell
 uv run gguf-mlops-factory run `
   --repo-id Qwen/Qwen2.5-3B-Instruct `
@@ -60,47 +64,46 @@ uv run gguf-mlops-factory run `
   --quant Q8_0
 ```
 
-### 4. Benchmark Empírico (`bench`)
-Executa `llama-bench` com `-ngl -1 -fa on -ctk q8_0 -ctv q8_0` nas profundidades `-d 0`, `-d 4096` e `-d 16384` (espelhando produção) e registra `pp` e `tg` (tok/s) em `evals/benchmarks.json`:
+### 4. Validação de Qualidade (`eval-quality`) — Papel 4
+Gera e faz cache dos logits do modelo base (`BF16`/`F16`) em `data/interim/<nome>/<nome>.baseline.logits` e avalia cada quantização via `llama-perplexity --kl-divergence`, salvando `PPL`, `Mean KLD` e `Same Top-P %` em `evals/quality.json`:
+```powershell
+uv run gguf-mlops-factory eval-quality `
+  --base-model data/interim/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-bf16.gguf `
+  --model outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf `
+  --eval-file data/calibration/Qwen2.5-3B-Instruct_calibration.txt `
+  --name Qwen2.5-3B-Instruct `
+  --quant-type Q8_0 `
+  --chunks 2
+```
+*(Resultado real validado na RTX 3060 para `Qwen2.5-3B-Instruct-Q8_0`: **`Mean KLD = 0.001272`**, **`Same Top-P = 98.235%`**, status `PASS`.)*
+
+### 5. Benchmark Empírico (`bench`) — Papel 5
+Executa `llama-bench` com `-ngl -1 -fa on -ctk q8_0 -ctv q8_0` nas profundidades `-d 0`, `-d 4096` e `-d 16384` e registra `pp` e `tg` (tok/s) em `evals/benchmarks.json`:
 ```powershell
 uv run gguf-mlops-factory bench `
-  --model outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q4_K_M.gguf `
+  --model outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf `
   --name Qwen2.5-3B-Instruct `
-  --quant-type Q4_K_M
+  --quant-type Q8_0
 ```
 
-### 5. Serving Inteligente em Modo Roteador (`serve`)
-Inicia o `llama-server.exe` em modo roteador com carregamento sob demanda (`--models-autoload`), despejo LRU por margem de VRAM (`--models-memory-margin 512`), porta automática (`--port 0`), contexto nativo do modelo (`-c 0`) protegido por auto-fit (`-fit on --fit-target 512 --fit-ctx 4096`), Flash Attention (`-fa on`), KV cache `q8_0` (`-ctk q8_0 -ctv q8_0`), slots unificados (`-np -1`), especulação `ngram-mod` sem arquivo extra e cache persistente em disco (`-cdisk data/prompt-cache --cache-disk-max-size 4096`):
+### 6. Serving Inteligente em Modo Roteador (`serve`) — Papel 5
+Inicia o `llama-server.exe` em modo roteador com carregamento sob demanda (`--models-autoload`), despejo LRU por margem de VRAM (`--models-memory-margin 512`), porta automática (`--port 0`), contexto nativo (`-c 0`) protegido por auto-fit (`-fit on --fit-target 512 --fit-ctx 4096`), Flash Attention (`-fa on`), KV cache `q8_0` (`-ctk q8_0 -ctv q8_0`), slots unificados (`-np -1`), especulação `ngram-mod` e cache persistente em disco (`-cdisk data/prompt-cache --cache-disk-max-size 4096`):
 ```powershell
 uv run gguf-mlops-factory serve
 ```
 
 Opções úteis:
-- **Modelo específico (fora do modo roteador):**
-  ```powershell
-  uv run gguf-mlops-factory serve -m outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf
-  ```
-- **Modelos com camadas MTP nativas:**
-  ```powershell
-  uv run gguf-mlops-factory serve --spec-type draft-mtp,ngram-mod
-  ```
-  *(Não use `draft-mtp` em modelos sem camadas MTP, como `Qwen2.5-3B-Instruct`, pois o `llama-server` aborta o carregamento.)*
-- **Modelo draft externo:**
-  ```powershell
-  uv run gguf-mlops-factory serve -m modelo.gguf -md draft.gguf --draft-max 8 --draft-min 2
-  ```
-- **Limitar contexto manualmente (ou desativar auto-fit):**
-  ```powershell
-  uv run gguf-mlops-factory serve -c 16384
-  uv run gguf-mlops-factory serve -c 0 --no-fit
-  ```
+- **Modelo específico:** `uv run gguf-mlops-factory serve -m outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf`
+- **Modelos com camadas MTP nativas:** `uv run gguf-mlops-factory serve --spec-type draft-mtp,ngram-mod`
+- **Modelo draft externo:** `uv run gguf-mlops-factory serve -m modelo.gguf -md draft.gguf --draft-max 8 --draft-min 2`
+- **Limitar contexto manualmente:** `uv run gguf-mlops-factory serve -c 16384`
 
 ---
 
 ## Estrutura do Projeto
 
 - `src/gguf_mlops_factory/core/`: Configurações (`pydantic-settings`), exceções tipadas, protocolos (`TypedDict`/`Protocol`) e logs estruturados (`structlog`).
-- `src/gguf_mlops_factory/adapters/`: Integração real com `nvidia-smi`/CIM Windows, `cmake`/`llama.cpp` (`run_bench`, `build_serve_command`, `serve`) e `huggingface-hub` (`hf_transfer`).
-- `src/gguf_mlops_factory/features/`: Os 7 estágios do pipeline e o orquestrador com persistência de estado.
+- `src/gguf_mlops_factory/adapters/`: Integração real com `nvidia-smi`/CIM Windows, `cmake`/`llama.cpp` (Papéis 1 a 5) e `huggingface-hub` (`hf_transfer`).
+- `src/gguf_mlops_factory/features/`: Os estágios do pipeline (`preflight`, `acquisition`, `conversion`, `calibration`, `imatrix`, `quantizer`, `quality`, `publisher`, `orchestrator`).
 - `src/gguf_mlops_factory/evolution/`: Benchmark empírico (`llama-bench`) e destilação automática de lições para `AGENTS.md` e `.github/skills/`.
-- `tests/`: Suíte de testes reais contra telemetria, filesystem e CLI.
+- `tests/`: Suíte de testes reais e unitários (`23/23 passing`).
