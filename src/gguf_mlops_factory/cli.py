@@ -65,10 +65,30 @@ def cmd_build_toolchain(
         bool,
         typer.Option("--force", help="Force full CMake rebuild of llama.cpp."),
     ] = False,
+    update: Annotated[
+        bool,
+        typer.Option("--update", help="Run git pull --ff-only and incremental rebuild."),
+    ] = False,
+    fa_all_quants: Annotated[
+        bool,
+        typer.Option("--fa-all-quants", help="Compile FlashAttention for all KV quant types."),
+    ] = False,
+    fa_quants: Annotated[
+        str | None,
+        typer.Option(
+            "--fa-quants",
+            help="Comma-separated GGML_CUDA_FA_QUANTS list (default: f16,q8_0,q4_0).",
+        ),
+    ] = None,
 ) -> None:
     try:
         adapter = LlamaCppAdapter()
-        build_dir = adapter.ensure_built(force_rebuild=force)
+        build_dir = adapter.ensure_built(
+            force_rebuild=force,
+            update=update,
+            fa_all_quants=fa_all_quants,
+            fa_quants=fa_quants,
+        )
         console.print(f"[bold green]llama.cpp CUDA build ready:[/bold green] {build_dir}")
     except AppError as exc:
         console.print(f"[bold red]Build Failed:[/bold red] {exc}")

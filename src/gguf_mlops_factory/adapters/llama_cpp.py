@@ -7,6 +7,14 @@ from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import AdapterError
 from gguf_mlops_factory.core.logging import logger
 
+REQUIRED_BINARIES: tuple[str, ...] = (
+    "llama-server",
+    "llama-quantize",
+    "llama-imatrix",
+    "llama-perplexity",
+    "llama-bench",
+)
+
 
 class LlamaCppAdapter:
     def __init__(self, repo_url: str = "https://github.com" + "/ggml-org/llama.cpp") -> None:
@@ -26,7 +34,21 @@ class LlamaCppAdapter:
                 return candidate
         raise AdapterError(f"Native llama.cpp binary '{name}.exe' not found in {self.build_dir}")
 
-    def ensure_built(self, force_rebuild: bool = False) -> Path:
+    def _has_all_required_binaries(self) -> bool:
+        for name in REQUIRED_BINARIES:
+            try:
+                self._find_binary(name)
+            except AdapterError:
+                return False
+        return True
+
+    def ensure_built(
+        self,
+        force_rebuild: bool = False,
+        update: bool = False,
+        fa_all_quants: bool = False,
+        fa_quants: str | None = None,
+    ) -> Path:
         for tool in ("git", "cmake"):
             if shutil.which(tool) is None:
                 raise AdapterError(f"Required native build tool missing from PATH: {tool}")
@@ -38,18 +60,38 @@ class LlamaCppAdapter:
                 ["git", "clone", "--depth", "1", self.repo_url, str(self.repo_dir)],
                 check=True,
             )
+        elif update:
+            logger.info("llama_cpp_git_pull", target=str(self.repo_dir))
+            try:
+                subprocess.run(
+                    ["git", "-C", str(self.repo_dir), "pull", "--ff-only"],
+                    check=True,
+                )
+            except subprocess.SubprocessError as exc:
+                raise AdapterError(f"Failed to update llama.cpp repository: {exc}") from exc
 
-        existing_bins = [
-            self.build_dir / "bin" / "llama-quantize.exe",
-            self.build_dir / "bin" / "Release" / "llama-quantize.exe",
-        ]
-        if any(p.exists() for p in existing_bins) and not force_rebuild:
+        if self._has_all_required_binaries() and not force_rebuild and not update:
             return self.build_dir
+
+        if shutil.which("nvcc") is None:
+            raise AdapterError("CUDA compiler 'nvcc' not found in PATH.")
+
+        use_ninja = shutil.which("ninja") is not None
+        if use_ninja and sys.platform == "win32" and shutil.which("cl") is None:
+            raise AdapterError(
+                "MSVC compiler 'cl.exe' not found in PATH. "
+                "Open a Developer Command Prompt or run VsDevCmd.bat -arch=x64 -host_arch=x64."
+            )
 
         if force_rebuild and self.build_dir.exists():
             shutil.rmtree(self.build_dir)
 
-        logger.info("llama_cpp_cmake_configure", cuda_arch=settings.CUDA_ARCHITECTURES)
+        resolved_fa_quants = "all" if fa_all_quants else (fa_quants or "f16,q8_0,q4_0")
+        logger.info(
+            "llama_cpp_cmake_configure",
+            cuda_arch=settings.CUDA_ARCHITECTURES,
+            fa_quants=resolved_fa_quants,
+        )
         configure_cmd = [
             "cmake",
             "-B",
@@ -58,10 +100,15 @@ class LlamaCppAdapter:
             str(self.repo_dir),
             "-DGGML_CUDA=ON",
             f"-DCMAKE_CUDA_ARCHITECTURES={settings.CUDA_ARCHITECTURES}",
+            "-DGGML_NATIVE=ON",
+            f"-DGGML_CUDA_FA_QUANTS={resolved_fa_quants}",
             "-DLLAMA_BUILD_TESTS=OFF",
+            "-DLLAMA_BUILD_EXAMPLES=OFF",
+            "-DLLAMA_BUILD_TOOLS=ON",
+            "-DLLAMA_BUILD_SERVER=ON",
             "-DLLAMA_CURL=OFF",
         ]
-        if shutil.which("ninja") is not None:
+        if use_ninja:
             configure_cmd.extend(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"])
 
         build_cmd = [

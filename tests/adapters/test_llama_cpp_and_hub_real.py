@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from gguf_mlops_factory.adapters.hf_hub import HfHubAdapter
-from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
+from gguf_mlops_factory.adapters.llama_cpp import REQUIRED_BINARIES, LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import AdapterError
 from gguf_mlops_factory.features.quality import parse_perplexity_output
@@ -287,3 +287,54 @@ def test_quantizer_supports_modern_iquants_and_recipe(
     assert captured["target_scoring"] == "auto"
     assert captured["max_buffer_size_mib"] == 2048
     assert str(captured["state_file"]).endswith("demo-IQ4_NL.bpw_state")
+def test_ensure_built_checks_all_required_binaries_and_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+    adapter = LlamaCppAdapter()
+    adapter.repo_dir.mkdir(parents=True)
+    bin_dir = adapter.build_dir / "bin"
+    bin_dir.mkdir(parents=True)
+
+    # Create only 4 of 5 binaries (missing llama-server.exe)
+    for name in REQUIRED_BINARIES:
+        if name != "llama-server":
+            (bin_dir / f"{name}.exe").write_bytes(b"")
+
+    monkeypatch.setattr(shutil, "which", lambda tool: f"/fake/{tool}")
+    mock_run = MagicMock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    adapter.ensure_built(update=True, fa_quants="f16,q8_0,q4_0")
+
+    calls = [c.args[0] for c in mock_run.call_args_list]
+    assert calls[0] == ["git", "-C", str(adapter.repo_dir), "pull", "--ff-only"]
+    cfg_cmd = calls[1]
+    assert "-DGGML_NATIVE=ON" in cfg_cmd
+    assert "-DGGML_CUDA_FA_QUANTS=f16,q8_0,q4_0" in cfg_cmd
+    assert "-DLLAMA_BUILD_EXAMPLES=OFF" in cfg_cmd
+    assert "-DLLAMA_BUILD_TOOLS=ON" in cfg_cmd
+    assert "-DLLAMA_BUILD_SERVER=ON" in cfg_cmd
+    assert "-DLLAMA_BUILD_TESTS=OFF" in cfg_cmd
+    assert "-DLLAMA_CURL=OFF" in cfg_cmd
+
+
+def test_ensure_built_skips_when_all_binaries_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+    adapter = LlamaCppAdapter()
+    adapter.repo_dir.mkdir(parents=True)
+    bin_dir = adapter.build_dir / "bin"
+    bin_dir.mkdir(parents=True)
+
+    for name in REQUIRED_BINARIES:
+        (bin_dir / f"{name}.exe").write_bytes(b"")
+
+    monkeypatch.setattr(shutil, "which", lambda tool: f"/fake/{tool}")
+    mock_run = MagicMock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    result = adapter.ensure_built()
+    assert result == adapter.build_dir
+    mock_run.assert_not_called()
