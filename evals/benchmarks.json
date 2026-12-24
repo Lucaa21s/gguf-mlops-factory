@@ -1,0 +1,26 @@
+[
+  {
+    "timestamp": "2026-12-24T17:38:59.866359+00:00",
+    "model_name": "Qwen2.5-3B-Instruct",
+    "quant_type": "Q4_K_M",
+    "depth": 0,
+    "pp_tok_s": 4798.49,
+    "tg_tok_s": 139.52
+  },
+  {
+    "timestamp": "2026-12-24T17:38:59.866359+00:00",
+    "model_name": "Qwen2.5-3B-Instruct",
+    "quant_type": "Q4_K_M",
+    "depth": 4096,
+    "pp_tok_s": 3964.98,
+    "tg_tok_s": 130.41
+  },
+  {
+    "timestamp": "2026-12-24T17:38:59.866359+00:00",
+    "model_name": "Qwen2.5-3B-Instruct",
+    "quant_type": "Q4_K_M",
+    "depth": 16384,
+    "pp_tok_s": 2590.96,
+    "tg_tok_s": 110.57
+  }
+]
