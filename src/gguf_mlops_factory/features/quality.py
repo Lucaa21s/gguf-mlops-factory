@@ -9,9 +9,9 @@ from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.logging import logger
 
-_PPL_RE = re.compile(r"Final estimate:\s*PPL\s*=\s*([0-9]+(?:\.[0-9]+)?)")
+_PPL_RE = re.compile(r"(?:Final estimate:\s*PPL\s*=|Mean\s+PPL\(Q\):)\s*([0-9]+(?:\.[0-9]+)?)")
 _MEAN_KLD_RE = re.compile(r"Mean\s+KLD:\s*([0-9]+(?:\.[0-9]+)?)")
-_TOP_P_RE = re.compile(r"Same\s+top\s+p:\s*([0-9]+(?:\.[0-9]+)?)\s*%")
+_TOP_P_RE = re.compile(r"Same\s+top\s+p:\s*([0-9]+(?:\.[0-9]+)?)[^\n%]*%")
 
 
 class QualityEntry(TypedDict):
