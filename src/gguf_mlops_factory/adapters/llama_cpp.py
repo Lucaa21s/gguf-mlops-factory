@@ -251,7 +251,7 @@ class LlamaCppAdapter:
         calibration_file: Path,
         out_imatrix: Path,
         ctx_size: int = 512,
-        n_gpu_layers: int = 99,
+        n_gpu_layers: int | None = None,
         dkl_probe: bool = False,
         probe_chunks: int | None = None,
         parse_special: bool = True,
@@ -279,11 +279,11 @@ class LlamaCppAdapter:
             output_format,
             "-c",
             str(ctx_size),
-            "-ngl",
-            str(n_gpu_layers),
             "-t",
             str(settings.CPU_THREADS),
         ]
+        if n_gpu_layers is not None:
+            cmd.extend(["-ngl", str(n_gpu_layers)])
         if parse_special:
             cmd.append("--parse-special")
         if no_ppl:
