@@ -14,6 +14,21 @@ class ConversionArtifacts:
     mmproj_gguf: Path | None
 
 
+@dataclass(frozen=True)
+class ConversionOptions:
+    use_temp_file: bool = True
+    fp8_as_q8: bool = False
+    fuse_qkv: bool = False
+    fuse_gate_up_exps: bool = False
+    target_model_dir: Path | None = None
+    sentence_transformers_dense: bool = False
+    split_max_size: str | None = None
+    metadata_path: Path | None = None
+    no_mtp: bool = False
+    no_ple: bool = False
+    dry_run: bool = False
+
+
 def _has_multimodal_projector(model_dir: Path) -> bool:
     config_path = model_dir / "config.json"
     if not config_path.exists():
@@ -29,10 +44,12 @@ def convert_hf_to_gguf(
     model_dir: Path,
     model_slug: str,
     outtype: str = "bf16",
+    options: ConversionOptions | None = None,
 ) -> ConversionArtifacts:
     if not model_dir.exists() or not model_dir.is_dir():
         raise PipelineError(f"Upstream model directory not found: {model_dir}")
 
+    opts = options if options is not None else ConversionOptions()
     adapter = LlamaCppAdapter()
     adapter.ensure_built()
 
@@ -40,7 +57,22 @@ def convert_hf_to_gguf(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     base_out = work_dir / f"{model_slug}-{outtype.upper()}.gguf"
-    base_gguf = adapter.convert_to_gguf(model_dir=model_dir, out_file=base_out, outtype=outtype)
+    base_gguf = adapter.convert_to_gguf(
+        model_dir=model_dir,
+        out_file=base_out,
+        outtype=outtype,
+        use_temp_file=opts.use_temp_file,
+        fp8_as_q8=opts.fp8_as_q8,
+        fuse_qkv=opts.fuse_qkv,
+        fuse_gate_up_exps=opts.fuse_gate_up_exps,
+        target_model_dir=opts.target_model_dir,
+        sentence_transformers_dense=opts.sentence_transformers_dense,
+        split_max_size=opts.split_max_size,
+        metadata_path=opts.metadata_path,
+        no_mtp=opts.no_mtp,
+        no_ple=opts.no_ple,
+        dry_run=opts.dry_run,
+    )
 
     mmproj_gguf: Path | None = None
     if _has_multimodal_projector(model_dir):
@@ -49,6 +81,8 @@ def convert_hf_to_gguf(
             model_dir=model_dir,
             out_file=mmproj_out,
             outtype="f16",
+            use_temp_file=opts.use_temp_file,
+            dry_run=opts.dry_run,
         )
 
     logger.info(

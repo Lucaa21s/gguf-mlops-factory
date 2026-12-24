@@ -338,3 +338,56 @@ def test_ensure_built_skips_when_all_binaries_present(
     result = adapter.ensure_built()
     assert result == adapter.build_dir
     mock_run.assert_not_called()
+def test_convert_to_gguf_and_mmproj_modern_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+    adapter = LlamaCppAdapter()
+    adapter.repo_dir.mkdir(parents=True)
+    (adapter.repo_dir / "convert_hf_to_gguf.py").write_text("# stub\n", encoding="utf-8")
+
+    mock_run = MagicMock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    adapter.convert_to_gguf(
+        model_dir="org/model-fp8",
+        out_file=tmp_path / "out.gguf",
+        outtype="bf16",
+        use_temp_file=True,
+        fp8_as_q8=True,
+        fuse_qkv=True,
+        fuse_gate_up_exps=True,
+        target_model_dir=tmp_path / "target",
+        sentence_transformers_dense=True,
+        split_max_size="4G",
+        metadata_path=tmp_path / "meta.json",
+        no_mtp=True,
+        no_ple=True,
+        remote=True,
+        dry_run=True,
+    )
+    cmd: list[str] = mock_run.call_args.args[0]
+    assert "org/model-fp8" in cmd
+    assert "--use-temp-file" in cmd
+    assert "--fp8-as-q8" in cmd
+    assert "--fuse-qkv" in cmd
+    assert "--fuse-gate-up-exps" in cmd
+    assert cmd[cmd.index("--target-model-dir") + 1] == str(tmp_path / "target")
+    assert "--sentence-transformers-dense-modules" in cmd
+    assert cmd[cmd.index("--split-max-size") + 1] == "4G"
+    assert cmd[cmd.index("--metadata") + 1] == str(tmp_path / "meta.json")
+    assert "--no-mtp" in cmd
+    assert "--no-ple" in cmd
+    assert "--remote" in cmd
+    assert "--dry-run" in cmd
+
+    adapter.convert_mmproj(
+        model_dir=tmp_path / "vl",
+        out_file=tmp_path / "mmproj.gguf",
+        use_temp_file=True,
+        dry_run=True,
+    )
+    mm_cmd: list[str] = mock_run.call_args.args[0]
+    assert "--mmproj" in mm_cmd
+    assert "--use-temp-file" in mm_cmd
+    assert "--dry-run" in mm_cmd
