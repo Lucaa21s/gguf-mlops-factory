@@ -1,0 +1,40 @@
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    APP_NAME: str = "gguf-mlops-factory"
+    LOG_LEVEL: str = "INFO"
+    GGUF_FACTORY_ROOT: Path = Field(default_factory=Path.cwd)
+    HF_TOKEN: str | None = None
+    CUDA_ARCHITECTURES: str = "86"
+    CPU_THREADS: int = 14
+    MIN_FREE_RAM_GB: float = 8.0
+    MIN_FREE_VRAM_MB: int = 4096
+
+    @property
+    def external_dir(self) -> Path:
+        return self.GGUF_FACTORY_ROOT / "external"
+
+    @property
+    def data_dir(self) -> Path:
+        return self.GGUF_FACTORY_ROOT / "data"
+
+    @property
+    def outputs_dir(self) -> Path:
+        return self.GGUF_FACTORY_ROOT / "outputs"
+
+    @property
+    def evals_dir(self) -> Path:
+        return self.GGUF_FACTORY_ROOT / "evals"
+
+
+settings = Settings()

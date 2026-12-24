@@ -1,0 +1,62 @@
+import json
+import subprocess
+
+from gguf_mlops_factory.core.config import settings
+from gguf_mlops_factory.core.exceptions import AdapterError, ResourceConstraintError
+from gguf_mlops_factory.core.interfaces import GpuMetrics, HostMetrics
+from gguf_mlops_factory.core.logging import logger
+
+
+class SystemTelemetryAdapter:
+    def get_gpu_info(self) -> GpuMetrics:
+        cmd = [
+            "nvidia-smi",
+            "--query-gpu=name,memory.total,memory.free,memory.used,driver_version",
+            "--format=csv,noheader,nounits",
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=10)
+        except (subprocess.SubprocessError, FileNotFoundError) as exc:
+            raise AdapterError(f"Failed to query NVIDIA GPU via nvidia-smi: {exc}") from exc
+
+        line = proc.stdout.strip().splitlines()[0]
+        parts = [p.strip() for p in line.split(",")]
+        return GpuMetrics(
+            name=parts[0],
+            total_vram_mb=int(data_val) if (data_val := parts[1]).isdigit() else 0,
+            free_vram_mb=int(data_val) if (data_val := parts[2]).isdigit() else 0,
+            used_vram_mb=int(data_val) if (data_val := parts[3]).isdigit() else 0,
+            driver_version=parts[4],
+        )
+
+    def get_memory_info(self) -> HostMetrics:
+        ps_script = (
+            "$os = Get-CimInstance Win32_OperatingSystem; "
+            "@{total=[math]::Round($os.TotalVisibleMemorySize/1MB,2); "
+            "free=[math]::Round($os.FreePhysicalMemory/1MB,2); "
+            "build=$os.BuildNumber} | ConvertTo-Json -Compress"
+        )
+        cmd = ["pwsh", "-NoProfile", "-Command", ps_script]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=10)
+            data = json.loads(proc.stdout.strip())
+        except (subprocess.SubprocessError, FileNotFoundError, json.JSONDecodeError) as exc:
+            raise AdapterError(f"Failed to query Windows host RAM via CIM: {exc}") from exc
+
+        return HostMetrics(
+            total_memory_gb=float(data["total"]),
+            free_memory_gb=float(data["free"]),
+            os_build=str(data["build"]),
+        )
+
+    def verify_headroom(self, enforce_ram_guard: bool = True) -> tuple[GpuMetrics, HostMetrics]:
+        gpu = self.get_gpu_info()
+        host = self.get_memory_info()
+        logger.info("telemetry_snapshot", gpu=gpu, host=host)
+
+        if enforce_ram_guard and host["free_memory_gb"] < settings.MIN_FREE_RAM_GB:
+            raise ResourceConstraintError(
+                f"Insufficient system RAM: {host['free_memory_gb']} GB free "
+                f"(minimum required: {settings.MIN_FREE_RAM_GB} GB)."
+            )
+        return gpu, host

@@ -1,0 +1,41 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Distribution / packaging
+build/
+dist/
+wheels/
+*.egg-info/
+.eggs/
+
+# Virtual environments & environment secrets
+.venv/
+venv/
+.env
+.env.local
+
+# Tooling & test caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local MLOps workspace artifacts & native builds
+external/
+data/
+outputs/
+*.gguf
+*.imatrix
+*.bin
+*.safetensors
+
+# IDE & OS metadata
+.vscode/*.log
+.DS_Store
+Thumbs.db
+
+.cache/

@@ -1,0 +1,123 @@
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+from gguf_mlops_factory.core.config import settings
+from gguf_mlops_factory.core.logging import logger
+from gguf_mlops_factory.features.acquisition import acquire_model
+from gguf_mlops_factory.features.calibration import build_calibration_corpus
+from gguf_mlops_factory.features.conversion import convert_hf_to_gguf
+from gguf_mlops_factory.features.imatrix import generate_imatrix
+from gguf_mlops_factory.features.preflight import run_preflight
+from gguf_mlops_factory.features.publisher import package_and_publish
+from gguf_mlops_factory.features.quantizer import quantize_model
+
+
+@dataclass(frozen=True)
+class PipelineConfig:
+    repo_id: str
+    model_slug: str
+    revision: str = "main"
+    outtype: str = "bf16"
+    quant_types: list[str] | None = None
+    use_imatrix: bool = True
+    hf_publish_repo_id: str | None = None
+    private: bool = True
+    enforce_ram_guard: bool = True
+
+
+class PipelineOrchestrator:
+    def __init__(self, config: PipelineConfig) -> None:
+        self.config = config
+        self.state_file = settings.data_dir / "state" / f"{config.model_slug}.json"
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+
+    def _load_state(self) -> dict[str, str]:
+        if not self.state_file.exists():
+            return {}
+        try:
+            loaded = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                return {str(k): str(v) for k, v in loaded.items()}
+        except json.JSONDecodeError:
+            pass
+        return {}
+
+    def _save_state(self, state: dict[str, str]) -> None:
+        self.state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+    def run(self) -> Path:
+        state = self._load_state()
+        logger.info("pipeline_start", model_slug=self.config.model_slug, resume_keys=list(state))
+
+        # Stage 1: Preflight
+        run_preflight(enforce_ram_guard=self.config.enforce_ram_guard)
+        state["preflight"] = "passed"
+        self._save_state(state)
+
+        # Stage 2: Acquisition
+        if "model_dir" in state and Path(state["model_dir"]).exists():
+            model_dir = Path(state["model_dir"])
+        else:
+            model_dir = acquire_model(repo_id=self.config.repo_id, revision=self.config.revision)
+            state["model_dir"] = str(model_dir)
+            self._save_state(state)
+
+        # Stage 3: Conversion
+        if "base_gguf" in state and Path(state["base_gguf"]).exists():
+            base_gguf = Path(state["base_gguf"])
+            mmproj_gguf = (
+                Path(state["mmproj_gguf"])
+                if state.get("mmproj_gguf") and Path(state["mmproj_gguf"]).exists()
+                else None
+            )
+        else:
+            artifacts = convert_hf_to_gguf(
+                model_dir=model_dir,
+                model_slug=self.config.model_slug,
+                outtype=self.config.outtype,
+            )
+            base_gguf = artifacts.base_gguf
+            mmproj_gguf = artifacts.mmproj_gguf
+            state["base_gguf"] = str(base_gguf)
+            state["mmproj_gguf"] = str(mmproj_gguf) if mmproj_gguf else ""
+            self._save_state(state)
+
+        # Stage 4 & 5: Calibration + Importance Matrix
+        imatrix_path: Path | None = None
+        if self.config.use_imatrix:
+            if "imatrix_path" in state and Path(state["imatrix_path"]).exists():
+                imatrix_path = Path(state["imatrix_path"])
+            else:
+                corpus_path = build_calibration_corpus(model_slug=self.config.model_slug)
+                imatrix_path = generate_imatrix(
+                    model_gguf=base_gguf,
+                    calibration_file=corpus_path,
+                    model_slug=self.config.model_slug,
+                )
+                state["imatrix_path"] = str(imatrix_path)
+                self._save_state(state)
+
+        # Stage 6: Quantization
+        quantized_files = quantize_model(
+            base_gguf=base_gguf,
+            model_slug=self.config.model_slug,
+            quant_types=self.config.quant_types,
+            imatrix_path=imatrix_path,
+        )
+        state["quantized_count"] = str(len(quantized_files))
+        self._save_state(state)
+
+        # Stage 7: Packaging & Publishing
+        bundle_dir = package_and_publish(
+            model_slug=self.config.model_slug,
+            artifacts=quantized_files,
+            mmproj_gguf=mmproj_gguf,
+            hf_repo_id=self.config.hf_publish_repo_id,
+            private=self.config.private,
+        )
+        state["bundle_dir"] = str(bundle_dir)
+        self._save_state(state)
+
+        logger.info("pipeline_completed", bundle_dir=str(bundle_dir))
+        return bundle_dir

@@ -1,0 +1,134 @@
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
+from gguf_mlops_factory.core.config import settings
+from gguf_mlops_factory.core.exceptions import AppError
+from gguf_mlops_factory.core.logging import setup_logging
+from gguf_mlops_factory.evolution.benchmark import run_empirical_benchmark
+from gguf_mlops_factory.features.orchestrator import PipelineConfig, PipelineOrchestrator
+from gguf_mlops_factory.features.preflight import run_preflight
+
+app = typer.Typer(
+    name="gguf-mlops-factory",
+    help="Native Windows 11 + CUDA GGUF conversion, imatrix calibration, and quantization factory.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+@app.callback()
+def main_callback() -> None:
+    setup_logging(settings.LOG_LEVEL)
+
+
+@app.command("preflight")
+def cmd_preflight(
+    enforce_ram_guard: Annotated[
+        bool,
+        typer.Option(
+            "--enforce-ram-guard/--no-enforce-ram-guard", help="Enforce >= 8 GB free RAM."
+        ),
+    ] = True,
+) -> None:
+    try:
+        report = run_preflight(enforce_ram_guard=enforce_ram_guard)
+    except AppError as exc:
+        console.print(f"[bold red]Preflight Failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title="GGUF MLOps Factory — Preflight Telemetry")
+    table.add_column("Subsystem", style="cyan")
+    table.add_column("Metric / Value", style="green")
+    table.add_row("Workspace Root", report.workspace_root)
+    table.add_row("GPU", f"{report.gpu['name']} (Driver {report.gpu['driver_version']})")
+    table.add_row(
+        "VRAM (Free / Total)",
+        f"{report.gpu['free_vram_mb']} MB / {report.gpu['total_vram_mb']} MB",
+    )
+    table.add_row(
+        "Host RAM (Free / Total)",
+        f"{report.host['free_memory_gb']} GB / {report.host['total_memory_gb']} GB",
+    )
+    table.add_row("Native Toolchain", "Ready (git, cmake)")
+    console.print(table)
+
+
+@app.command("build-toolchain")
+def cmd_build_toolchain(
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Force full CMake rebuild of llama.cpp."),
+    ] = False,
+) -> None:
+    try:
+        adapter = LlamaCppAdapter()
+        build_dir = adapter.ensure_built(force_rebuild=force)
+        console.print(f"[bold green]llama.cpp CUDA build ready:[/bold green] {build_dir}")
+    except AppError as exc:
+        console.print(f"[bold red]Build Failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("run")
+def cmd_run(
+    repo_id: Annotated[str, typer.Option("--repo-id", help="Hugging Face source model repo ID.")],
+    slug: Annotated[str, typer.Option("--slug", help="Canonical output GGUF base name.")],
+    outtype: Annotated[str, typer.Option("--outtype", help="Base GGUF precision.")] = "bf16",
+    quant: Annotated[
+        list[str] | None,
+        typer.Option("--quant", help="Target quantization types (repeatable)."),
+    ] = None,
+    imatrix: Annotated[
+        bool,
+        typer.Option("--imatrix/--no-imatrix", help="Compute importance matrix before quantizing."),
+    ] = True,
+    publish_repo: Annotated[
+        str | None,
+        typer.Option("--publish-repo", help="Optional HF target repo ID for release upload."),
+    ] = None,
+    enforce_ram_guard: Annotated[
+        bool,
+        typer.Option("--enforce-ram-guard/--no-enforce-ram-guard"),
+    ] = True,
+) -> None:
+    cfg = PipelineConfig(
+        repo_id=repo_id,
+        model_slug=slug,
+        outtype=outtype,
+        quant_types=quant,
+        use_imatrix=imatrix,
+        hf_publish_repo_id=publish_repo,
+        enforce_ram_guard=enforce_ram_guard,
+    )
+    try:
+        bundle_dir = PipelineOrchestrator(cfg).run()
+        console.print(f"[bold green]Pipeline Completed. Release Bundle:[/bold green] {bundle_dir}")
+    except AppError as exc:
+        console.print(f"[bold red]Pipeline Failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@app.command("bench")
+def cmd_bench(
+    model_path: Annotated[Path, typer.Option("--model", help="Path to quantized .gguf artifact.")],
+    name: Annotated[str, typer.Option("--name", help="Model display name for evals log.")],
+    quant_type: Annotated[str, typer.Option("--quant-type", help="Quantization label.")] = "Q4_K_M",
+) -> None:
+    try:
+        entries = run_empirical_benchmark(
+            model_gguf=model_path,
+            model_name=name,
+            quant_type=quant_type,
+        )
+        console.print(
+            f"[bold green]Recorded {len(entries)} benchmark entries[/bold green] "
+            f"in {settings.evals_dir / 'benchmarks.json'}"
+        )
+    except AppError as exc:
+        console.print(f"[bold red]Benchmark Failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
