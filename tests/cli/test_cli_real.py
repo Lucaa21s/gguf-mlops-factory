@@ -13,6 +13,7 @@ def test_cli_help_real() -> None:
     assert "build-toolchain" in proc.stdout
     assert "run" in proc.stdout
     assert "bench" in proc.stdout
+    assert "serve" in proc.stdout
 
 
 def test_cli_preflight_real() -> None:

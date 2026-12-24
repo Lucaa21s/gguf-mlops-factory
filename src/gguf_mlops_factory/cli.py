@@ -132,3 +132,97 @@ def cmd_bench(
     except AppError as exc:
         console.print(f"[bold red]Benchmark Failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
+
+
+@app.command("serve")
+def cmd_serve(
+    model: Annotated[
+        Path | None,
+        typer.Option("--model", "-m", help="Path to GGUF model (omit for router mode)."),
+    ] = None,
+    models_dir: Annotated[
+        Path | None,
+        typer.Option("--models-dir", help="Directory with GGUF models for router mode."),
+    ] = None,
+    memory_margin: Annotated[
+        int,
+        typer.Option("--memory-margin", help="VRAM margin in MB for LRU eviction."),
+    ] = 512,
+    host: Annotated[str, typer.Option("--host", help="Bind host address.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="Bind port (0 = auto-assign).")] = 0,
+    ctx_size: Annotated[
+        int, typer.Option("--ctx-size", "-c", help="Context size (0 = native model max).")
+    ] = 0,
+    fit: Annotated[
+        bool,
+        typer.Option("--fit/--no-fit", help="Enable automatic VRAM/context fitting."),
+    ] = True,
+    flash_attn: Annotated[
+        str,
+        typer.Option("--flash-attn", "-fa", help="Flash Attention mode (on/off/auto)."),
+    ] = "on",
+    kv_cache: Annotated[
+        str,
+        typer.Option("--kv-cache", help="KV cache quantization type for K and V."),
+    ] = "q8_0",
+    parallel: Annotated[
+        int,
+        typer.Option("--parallel", "-np", help="Number of slots (-1 = auto Unified KV)."),
+    ] = -1,
+    cors_origins: Annotated[
+        str,
+        typer.Option("--cors-origins", help="Allowed CORS origins."),
+    ] = "localhost",
+    tensor_override: Annotated[
+        str | None,
+        typer.Option("--tensor-override", "-ot", help="Override tensor buffer types."),
+    ] = None,
+    spec_type: Annotated[
+        str,
+        typer.Option(
+            "--spec-type",
+            help="Speculative strategy ('ngram-mod', 'draft-mtp,ngram-mod', or 'none').",
+        ),
+    ] = "ngram-mod",
+    draft_model: Annotated[
+        Path | None,
+        typer.Option("--draft-model", "-md", help="Optional draft model GGUF path."),
+    ] = None,
+    draft_max: Annotated[
+        int,
+        typer.Option("--draft-max", help="Max speculative draft tokens."),
+    ] = 8,
+    draft_min: Annotated[
+        int,
+        typer.Option("--draft-min", help="Min speculative draft tokens."),
+    ] = 2,
+    mmproj: Annotated[
+        Path | None,
+        typer.Option("--mmproj", help="Optional multimodal projector GGUF path."),
+    ] = None,
+) -> None:
+    try:
+        adapter = LlamaCppAdapter()
+        resolved_models_dir = models_dir if models_dir is not None else settings.outputs_dir
+        adapter.serve(
+            model_gguf=model,
+            models_dir=resolved_models_dir,
+            models_memory_margin=memory_margin,
+            host=host,
+            port=port,
+            ctx_size=ctx_size,
+            fit_vram=fit,
+            flash_attn=flash_attn,
+            kv_cache_type=kv_cache,
+            parallel=parallel,
+            cors_origins=cors_origins,
+            tensor_override=tensor_override,
+            spec_type=spec_type,
+            draft_model=draft_model,
+            draft_max=draft_max,
+            draft_min=draft_min,
+            mmproj=mmproj,
+        )
+    except AppError as exc:
+        console.print(f"[bold red]Serve Failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
