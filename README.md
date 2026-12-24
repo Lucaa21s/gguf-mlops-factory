@@ -1,6 +1,6 @@
 # gguf-mlops-factory
 
-Fábrica MLOps nativa em **Windows 11 + CUDA (`sm_86`)** para conversão, calibração cirúrgica com matriz de importância (`imatrix`), quantização multi-bit (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`), empacotamento verificável (`SHA-256`) e benchmark empírico de modelos **GGUF** (`ggml-org/llama.cpp`).
+Fábrica MLOps nativa em **Windows 11 + CUDA (`sm_86`)** para conversão, calibração cirúrgica com matriz de importância (`imatrix`), quantização multi-bit (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ4_XS`), empacotamento verificável (`SHA-256`), benchmark empírico e serving em modo roteador com **`ggml-org/llama.cpp` 1.2.0-dev (`47bde17`)**.
 
 ---
 
@@ -44,7 +44,7 @@ uv run gguf-mlops-factory preflight
 *(Para rodar sem bloquear quando a RAM livre estiver abaixo de 8.0 GB, utilize `--no-enforce-ram-guard`.)*
 
 ### 2. Compilação Nativa do `llama.cpp` com CUDA (`build-toolchain`)
-Clona `ggml-org/llama.cpp` em `external/llama.cpp` e compila os binários nativos (`llama-quantize.exe`, `llama-imatrix.exe`, `llama-bench.exe`) para `sm_86`:
+Clona `ggml-org/llama.cpp` em `external/llama.cpp` e compila os binários nativos (`llama-quantize.exe`, `llama-imatrix.exe`, `llama-bench.exe`, `llama-server.exe`) para `sm_86`:
 ```powershell
 uv run gguf-mlops-factory build-toolchain
 ```
@@ -61,7 +61,7 @@ uv run gguf-mlops-factory run `
 ```
 
 ### 4. Benchmark Empírico (`bench`)
-Executa `llama-bench` nas profundidades `-d 0`, `-d 4096` e `-d 16384` e registra `pp` e `tg` (tok/s) em `evals/benchmarks.json`:
+Executa `llama-bench` com `-ngl -1 -fa on -ctk q8_0 -ctv q8_0` nas profundidades `-d 0`, `-d 4096` e `-d 16384` (espelhando produção) e registra `pp` e `tg` (tok/s) em `evals/benchmarks.json`:
 ```powershell
 uv run gguf-mlops-factory bench `
   --model outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q4_K_M.gguf `
@@ -69,12 +69,38 @@ uv run gguf-mlops-factory bench `
   --quant-type Q4_K_M
 ```
 
+### 5. Serving Inteligente em Modo Roteador (`serve`)
+Inicia o `llama-server.exe` em modo roteador com carregamento sob demanda (`--models-autoload`), despejo LRU por margem de VRAM (`--models-memory-margin 512`), porta automática (`--port 0`), contexto nativo do modelo (`-c 0`) protegido por auto-fit (`-fit on --fit-target 512 --fit-ctx 4096`), Flash Attention (`-fa on`), KV cache `q8_0` (`-ctk q8_0 -ctv q8_0`), slots unificados (`-np -1`), especulação `ngram-mod` sem arquivo extra e cache persistente em disco (`-cdisk data/prompt-cache --cache-disk-max-size 4096`):
+```powershell
+uv run gguf-mlops-factory serve
+```
+
+Opções úteis:
+- **Modelo específico (fora do modo roteador):**
+  ```powershell
+  uv run gguf-mlops-factory serve -m outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf
+  ```
+- **Modelos com camadas MTP nativas:**
+  ```powershell
+  uv run gguf-mlops-factory serve --spec-type draft-mtp,ngram-mod
+  ```
+  *(Não use `draft-mtp` em modelos sem camadas MTP, como `Qwen2.5-3B-Instruct`, pois o `llama-server` aborta o carregamento.)*
+- **Modelo draft externo:**
+  ```powershell
+  uv run gguf-mlops-factory serve -m modelo.gguf -md draft.gguf --draft-max 8 --draft-min 2
+  ```
+- **Limitar contexto manualmente (ou desativar auto-fit):**
+  ```powershell
+  uv run gguf-mlops-factory serve -c 16384
+  uv run gguf-mlops-factory serve -c 0 --no-fit
+  ```
+
 ---
 
 ## Estrutura do Projeto
 
 - `src/gguf_mlops_factory/core/`: Configurações (`pydantic-settings`), exceções tipadas, protocolos (`TypedDict`/`Protocol`) e logs estruturados (`structlog`).
-- `src/gguf_mlops_factory/adapters/`: Integração real com `nvidia-smi`/CIM Windows, `cmake`/`llama.cpp` e `huggingface-hub` (`hf_transfer`).
+- `src/gguf_mlops_factory/adapters/`: Integração real com `nvidia-smi`/CIM Windows, `cmake`/`llama.cpp` (`run_bench`, `build_serve_command`, `serve`) e `huggingface-hub` (`hf_transfer`).
 - `src/gguf_mlops_factory/features/`: Os 7 estágios do pipeline e o orquestrador com persistência de estado.
 - `src/gguf_mlops_factory/evolution/`: Benchmark empírico (`llama-bench`) e destilação automática de lições para `AGENTS.md` e `.github/skills/`.
 - `tests/`: Suíte de testes reais contra telemetria, filesystem e CLI.

@@ -47,7 +47,7 @@ gguf-mlops-factory/
 │       ├── adapters/                  # Conectores externos isolados
 │       │   ├── __init__.py
 │       │   ├── telemetry.py           # Leitura real via nvidia-smi + Windows CIM RAM + guard >= 8 GB
-│       │   ├── llama_cpp.py           # Build dinâmico CMake/MSVC/CUDA (sm_86) + wrappers llama.cpp
+│       │   ├── llama_cpp.py           # Build CMake/CUDA (sm_86) + wrappers llama.cpp 1.2.0-dev
 │       │   └── hf_hub.py              # Download/Upload acelerado (HF_HUB_ENABLE_HF_TRANSFER=1) + SHA-256
 │       ├── features/                  # Casos de uso do pipeline de 7 estágios
 │       │   ├── __init__.py
@@ -65,7 +65,7 @@ gguf-mlops-factory/
 │       │   └── distiller.py           # Destilação de falhas e lições para AGENTS.md e .github/skills/
 │       ├── cli.py                     # Interface de linha de comando (Typer + Rich)
 │       └── main.py                    # Entrypoint principal exposto via [project.scripts]
-├── tests/                             # Espelha src/ — 100% testes reais (11/11 passing)
+├── tests/                             # Espelha src/ — suíte de testes unitários e reais (15/15 passing)
 │   ├── adapters/
 │   │   ├── test_telemetry_real.py
 │   │   └── test_llama_cpp_and_hub_real.py
@@ -92,12 +92,15 @@ gguf-mlops-factory/
   - `uv run gguf-mlops-factory build-toolchain` (ou `--force`)
   - `uv run gguf-mlops-factory run --repo-id <org/model> --slug <Model-Name>`
   - `uv run gguf-mlops-factory bench --model <path.gguf> --name <Model-Name> --quant-type <Q4_K_M>`
+  - `uv run gguf-mlops-factory serve` (modo roteador com `--models-autoload`, `--models-memory-margin 512`, `--port 0`, `-c 0`, `-fit on`, `-fa on`, `-ctk q8_0 -ctv q8_0`, `-np -1`, `--spec-type ngram-mod`, `-cdisk data/prompt-cache`)
 
 ---
 
 ## 4. Fluxo de Auto-Evolução e Destilação
 
-- Sempre que o motor nativo (`ggml-org/llama.cpp`) for recompilado ou um modelo quantizado for produzido, execute `llama-bench` nas profundidades `-d 0`, `-d 4096` e `-d 16384` e persista `pp` e `tg` (tok/s) em `evals/benchmarks.json`.
+- Sempre que o motor nativo (`ggml-org/llama.cpp` 1.2.0-dev, commit `47bde17`) for recompilado ou um modelo quantizado for produzido, execute `llama-bench` com `-ngl -1 -fa on -ctk q8_0 -ctv q8_0` nas profundidades `-d 0`, `-d 4096` e `-d 16384` e persista `pp` e `tg` (tok/s) em `evals/benchmarks.json`.
+- **Lição destilada (`draft-mtp` em modo roteador):** Em `llama.cpp 1.2.0-dev` (`47bde17`), `--spec-type draft-mtp,ngram-mod` aborta o carregamento (`exit status 1`) em modelos sem camadas MTP nativas (ex.: `Qwen2.5-3B-Instruct`). O padrão do modo roteador deve permanecer `spec_type="ngram-mod"`, ativando `draft-mtp` apenas explicitamente em modelos compatíveis.
+- **Lição destilada (`-c 0` com `-fit on`):** `--ctx-size 0` solicita o contexto nativo do modelo (`n_ctx_train`), mas com `-fit on` o `llama-server` pode reduzir automaticamente até `--fit-ctx` (`4096`) para respeitar `--fit-target` (`512` MiB) na RTX 3060.
 - Qualquer regressão de vazão (`> 5%`), falha de compilação CUDA ou erro recorrente deve ser registrado pelo módulo `evolution/distiller.py` como regra preventiva neste `AGENTS.md` ou como skill modular em `.github/skills/<nome>/SKILL.md`.
 
 ---
