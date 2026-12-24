@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 
 from gguf_mlops_factory.core.config import settings
@@ -30,13 +31,17 @@ class SystemTelemetryAdapter:
         )
 
     def get_memory_info(self) -> HostMetrics:
+        shell_bin = shutil.which("pwsh") or shutil.which("powershell")
+        if shell_bin is None:
+            raise AdapterError("Neither 'pwsh' nor 'powershell' was found in PATH.")
+
         ps_script = (
             "$os = Get-CimInstance Win32_OperatingSystem; "
             "@{total=[math]::Round($os.TotalVisibleMemorySize/1MB,2); "
             "free=[math]::Round($os.FreePhysicalMemory/1MB,2); "
             "build=$os.BuildNumber} | ConvertTo-Json -Compress"
         )
-        cmd = ["pwsh", "-NoProfile", "-Command", ps_script]
+        cmd = [shell_bin, "-NoProfile", "-Command", ps_script]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=10)
             data = json.loads(proc.stdout.strip())

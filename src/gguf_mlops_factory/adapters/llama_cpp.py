@@ -59,6 +59,7 @@ class LlamaCppAdapter:
             "-DGGML_CUDA=ON",
             f"-DCMAKE_CUDA_ARCHITECTURES={settings.CUDA_ARCHITECTURES}",
             "-DLLAMA_BUILD_TESTS=OFF",
+            "-DLLAMA_CURL=OFF",
         ]
         if shutil.which("ninja") is not None:
             configure_cmd.extend(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release"])
@@ -187,6 +188,8 @@ class LlamaCppAdapter:
             str(model_gguf),
             "-d",
             depth_arg,
+            "-ngl",
+            "99",
             "-t",
             str(settings.CPU_THREADS),
             "-o",

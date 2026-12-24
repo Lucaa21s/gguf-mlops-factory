@@ -64,7 +64,8 @@ class PipelineOrchestrator:
             self._save_state(state)
 
         # Stage 3: Conversion
-        if "base_gguf" in state and Path(state["base_gguf"]).exists():
+        same_outtype = state.get("base_outtype") == self.config.outtype.lower()
+        if same_outtype and "base_gguf" in state and Path(state["base_gguf"]).exists():
             base_gguf = Path(state["base_gguf"])
             mmproj_gguf = (
                 Path(state["mmproj_gguf"])
@@ -80,16 +81,21 @@ class PipelineOrchestrator:
             base_gguf = artifacts.base_gguf
             mmproj_gguf = artifacts.mmproj_gguf
             state["base_gguf"] = str(base_gguf)
+            state["base_outtype"] = self.config.outtype.lower()
             state["mmproj_gguf"] = str(mmproj_gguf) if mmproj_gguf else ""
+            state.pop("imatrix_path", None)
             self._save_state(state)
 
-        # Stage 4 & 5: Calibration + Importance Matrix
+        # Stage 4 & 5: Official Model Calibration + Importance Matrix
         imatrix_path: Path | None = None
         if self.config.use_imatrix:
             if "imatrix_path" in state and Path(state["imatrix_path"]).exists():
                 imatrix_path = Path(state["imatrix_path"])
             else:
-                corpus_path = build_calibration_corpus(model_slug=self.config.model_slug)
+                corpus_path = build_calibration_corpus(
+                    model_dir=model_dir,
+                    model_slug=self.config.model_slug,
+                )
                 imatrix_path = generate_imatrix(
                     model_gguf=base_gguf,
                     calibration_file=corpus_path,

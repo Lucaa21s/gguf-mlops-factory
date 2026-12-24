@@ -17,8 +17,9 @@ def quantize_model(
     if not base_gguf.exists():
         raise PipelineError(f"Base GGUF file not found for quantization: {base_gguf}")
 
-    targets = quant_types if quant_types else ["Q4_K_M", "Q5_K_M", "Q8_0"]
-    invalid = [q for q in targets if q.upper() not in SUPPORTED_QUANTS]
+    raw_targets = quant_types if quant_types else ["Q4_K_M", "Q5_K_M", "Q8_0"]
+    targets = list(dict.fromkeys(q.strip().upper() for q in raw_targets if q.strip()))
+    invalid = [q for q in targets if q not in SUPPORTED_QUANTS]
     if invalid:
         raise PipelineError(
             f"Unsupported quantization types: {', '.join(invalid)}. "
@@ -32,8 +33,7 @@ def quantize_model(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     produced: list[Path] = []
-    for qtype in targets:
-        normalized_q = qtype.upper()
+    for normalized_q in targets:
         out_file = out_dir / f"{model_slug}-{normalized_q}.gguf"
         use_imatrix = imatrix_path if normalized_q != "Q8_0" else None
 

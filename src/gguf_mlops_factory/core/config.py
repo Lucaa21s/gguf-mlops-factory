@@ -1,6 +1,7 @@
 from pathlib import Path
+from typing import Any
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,12 +14,19 @@ class Settings(BaseSettings):
 
     APP_NAME: str = "gguf-mlops-factory"
     LOG_LEVEL: str = "INFO"
-    GGUF_FACTORY_ROOT: Path = Field(default_factory=Path.cwd)
+    GGUF_FACTORY_ROOT: Path = Field(default_factory=lambda: Path.cwd().resolve())
     HF_TOKEN: str | None = None
     CUDA_ARCHITECTURES: str = "86"
     CPU_THREADS: int = 14
     MIN_FREE_RAM_GB: float = 8.0
     MIN_FREE_VRAM_MB: int = 4096
+
+    @field_validator("GGUF_FACTORY_ROOT", mode="before")
+    @classmethod
+    def _resolve_root(cls, value: Any) -> Path:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return Path.cwd().resolve()
+        return Path(str(value)).expanduser().resolve()
 
     @property
     def external_dir(self) -> Path:

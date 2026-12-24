@@ -20,12 +20,51 @@ def test_preflight_real() -> None:
 def test_calibration_and_packaging_real(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
 
+    model_dir = tmp_path / "upstream_model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["Qwen2ForCausalLM"],
+                "model_type": "qwen2",
+                "hidden_size": 896,
+                "num_hidden_layers": 24,
+                "vocab_size": 151936,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "tokenizer_config.json").write_text(
+        json.dumps(
+            {
+                "bos_token": "<|endoftext|>",
+                "eos_token": "<|im_end|>",
+                "chat_template": (
+                    "{% for m in messages %}<|im_start|>{{ m.role }}\n"
+                    "{{ m.content }}<|im_end|>{% endfor %}"
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (model_dir / "README.md").write_text(
+        "# Official Model Card\n\n## Architecture Details\n"
+        "This model uses Grouped-Query Attention (GQA) with SwiGLU activation and RoPE embeddings "
+        "optimized for long-context deterministic reasoning and code synthesis.",
+        encoding="utf-8",
+    )
+
     corpus = build_calibration_corpus(
+        model_dir=model_dir,
         model_slug="unit-smoke",
         extra_blocks=["Custom domain verification anchor block."],
     )
     assert corpus.exists()
     content = corpus.read_text(encoding="utf-8")
+    assert len(content) >= 24576
+    assert "<|im_start|>system" in content
+    assert "Qwen2ForCausalLM" in content
+    assert "Grouped-Query Attention (GQA)" in content
     assert "Custom domain verification anchor block." in content
 
     fake_gguf = tmp_path / "unit-smoke-Q4_K_M.gguf"
