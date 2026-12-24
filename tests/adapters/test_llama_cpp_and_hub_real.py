@@ -391,3 +391,42 @@ def test_convert_to_gguf_and_mmproj_modern_flags(
     assert "--mmproj" in mm_cmd
     assert "--use-temp-file" in mm_cmd
     assert "--dry-run" in mm_cmd
+def test_compute_imatrix_modern_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = LlamaCppAdapter()
+    imatrix_bin = tmp_path / "llama-imatrix.exe"
+    imatrix_bin.write_bytes(b"")
+    monkeypatch.setattr(adapter, "_find_binary", lambda name: imatrix_bin)
+    mock_run = MagicMock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
+    monkeypatch.setattr(subprocess, "run", mock_run)
+
+    prev_a = tmp_path / "a.imatrix.gguf"
+    prev_b = tmp_path / "b.imatrix.gguf"
+    adapter.compute_imatrix(
+        model_gguf=tmp_path / "base.gguf",
+        calibration_file=tmp_path / "cal.txt",
+        out_imatrix=tmp_path / "out.imatrix.gguf",
+        parse_special=True,
+        output_format="gguf",
+        no_ppl=True,
+        chunks=16,
+        from_chunk=2,
+        output_frequency=5,
+        save_frequency=10,
+        in_files=[prev_a, prev_b],
+        nextn=True,
+        show_statistics=True,
+    )
+
+    cmd: list[str] = mock_run.call_args.args[0]
+    assert cmd[cmd.index("--output-format") + 1] == "gguf"
+    assert "--parse-special" in cmd
+    assert "--no-ppl" in cmd
+    assert cmd[cmd.index("--chunks") + 1] == "16"
+    assert cmd[cmd.index("--from-chunk") + 1] == "2"
+    assert cmd[cmd.index("--output-frequency") + 1] == "5"
+    assert cmd[cmd.index("--save-frequency") + 1] == "10"
+    assert cmd[cmd.index("--in-file") + 1] == f"{prev_a},{prev_b}"
+    assert "--nextn" in cmd
+    assert "--show-statistics" in cmd

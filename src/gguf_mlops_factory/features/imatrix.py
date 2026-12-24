@@ -21,6 +21,10 @@ def generate_imatrix(
     model_slug: str,
     dkl_probe: bool = False,
     probe_chunks: int | None = None,
+    parse_special: bool = True,
+    output_format: str = "gguf",
+    no_ppl: bool = False,
+    chunks: int | None = None,
 ) -> Path:
     if not model_gguf.exists():
         raise PipelineError(f"Base GGUF file not found for imatrix: {model_gguf}")
@@ -33,7 +37,8 @@ def generate_imatrix(
 
     out_dir = settings.data_dir / "interim" / model_slug
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_imatrix = out_dir / f"{model_slug}.imatrix"
+    ext = "imatrix.gguf" if output_format == "gguf" else "imatrix"
+    out_imatrix = out_dir / f"{model_slug}.{ext}"
 
     adapter = LlamaCppAdapter()
     adapter.ensure_built()
@@ -45,12 +50,18 @@ def generate_imatrix(
         n_gpu_layers=n_gpu_layers,
         dkl_probe=dkl_probe,
         probe_chunks=probe_chunks,
+        parse_special=parse_special,
+        output_format=output_format,
+        no_ppl=no_ppl,
+        chunks=chunks,
     )
     logger.info(
         "imatrix_generated",
         imatrix_path=str(result_path),
         ctx_size=ctx_size,
         n_gpu_layers=n_gpu_layers,
+        output_format=output_format,
+        parse_special=parse_special,
         dkl_probe=dkl_probe,
     )
     return result_path

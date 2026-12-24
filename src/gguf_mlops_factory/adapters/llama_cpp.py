@@ -244,6 +244,16 @@ class LlamaCppAdapter:
         n_gpu_layers: int = 99,
         dkl_probe: bool = False,
         probe_chunks: int | None = None,
+        parse_special: bool = True,
+        output_format: str = "gguf",
+        no_ppl: bool = False,
+        chunks: int | None = None,
+        from_chunk: int | None = None,
+        output_frequency: int | None = None,
+        save_frequency: int | None = None,
+        in_files: list[Path] | None = None,
+        nextn: bool = False,
+        show_statistics: bool = False,
     ) -> Path:
         imatrix_bin = self._find_binary("llama-imatrix")
         out_imatrix.parent.mkdir(parents=True, exist_ok=True)
@@ -255,6 +265,8 @@ class LlamaCppAdapter:
             str(calibration_file),
             "-o",
             str(out_imatrix),
+            "--output-format",
+            output_format,
             "-c",
             str(ctx_size),
             "-ngl",
@@ -262,6 +274,24 @@ class LlamaCppAdapter:
             "-t",
             str(settings.CPU_THREADS),
         ]
+        if parse_special:
+            cmd.append("--parse-special")
+        if no_ppl:
+            cmd.append("--no-ppl")
+        if chunks is not None:
+            cmd.extend(["--chunks", str(chunks)])
+        if from_chunk is not None:
+            cmd.extend(["--from-chunk", str(from_chunk)])
+        if output_frequency is not None:
+            cmd.extend(["--output-frequency", str(output_frequency)])
+        if save_frequency is not None:
+            cmd.extend(["--save-frequency", str(save_frequency)])
+        if in_files:
+            cmd.extend(["--in-file", ",".join(str(p) for p in in_files)])
+        if nextn:
+            cmd.append("--nextn")
+        if show_statistics:
+            cmd.append("--show-statistics")
         if dkl_probe:
             cmd.append("--dkl-probe")
             if probe_chunks is not None:
@@ -271,6 +301,8 @@ class LlamaCppAdapter:
             "llama_cpp_imatrix_start",
             model=str(model_gguf),
             ctx_size=ctx_size,
+            output_format=output_format,
+            parse_special=parse_special,
             dkl_probe=dkl_probe,
             probe_chunks=probe_chunks,
         )
