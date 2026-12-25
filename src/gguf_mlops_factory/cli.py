@@ -476,7 +476,7 @@ def cmd_registry_search(
     baseline_sha256: Annotated[str | None, typer.Option("--baseline-sha256")] = None,
     eval_context_size: Annotated[int | None, typer.Option("--eval-context-size", min=1)] = None,
     evaluation_status: Annotated[
-        EvalStatus | None,
+        str | None,
         typer.Option("--evaluation-status", help="Filter by pass, warn, fail, or unknown."),
     ] = None,
     tool_calling: Annotated[bool, typer.Option("--tool-calling/--no-tool-calling")] = False,
@@ -499,7 +499,7 @@ def cmd_registry_search(
         eval_file_sha256=eval_file_sha256,
         baseline_sha256=baseline_sha256,
         eval_context_size=eval_context_size,
-        evaluation_status=evaluation_status,
+        evaluation_status=cast(EvalStatus | None, evaluation_status),
         require_tool_calling=tool_calling,
         require_structured_output=structured_output,
         require_embeddings=embeddings,
