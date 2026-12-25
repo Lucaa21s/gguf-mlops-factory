@@ -5,13 +5,13 @@ from pathlib import Path
 from typing import Any
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
+from gguf_mlops_factory.adapters.telemetry import SystemTelemetryAdapter
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import AdapterError, PipelineError
 from gguf_mlops_factory.core.interfaces import BenchmarkEntry
 from gguf_mlops_factory.core.logging import logger
-from gguf_mlops_factory.registry import RegistryStore
-from gguf_mlops_factory.adapters.telemetry import SystemTelemetryAdapter
 from gguf_mlops_factory.evolution.distiller import distill_lesson_to_agents
+from gguf_mlops_factory.registry import RegistryStore
 
 
 def _load_history(history_path: Path) -> list[BenchmarkEntry]:
