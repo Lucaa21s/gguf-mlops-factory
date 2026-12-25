@@ -9,6 +9,7 @@ from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.logging import logger
+from gguf_mlops_factory.registry import RegistryStore
 
 _PPL_RE = re.compile(r"Final estimate:\s*PPL\s*=\s*([0-9]+(?:\.[0-9]+)?)")
 _MEAN_PPL_Q_RE = re.compile(r"Mean\s+PPL\(Q\):\s*([0-9]+(?:\.[0-9]+)?)")
@@ -50,6 +51,14 @@ def _full_file_digest(path: Path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             hasher.update(chunk)
     return hasher.hexdigest()[:16]
+
+
+def _full_sha256(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()
 
 
 def compute_eval_fingerprint(
@@ -181,6 +190,26 @@ def evaluate_quant_quality(
     history = _load_quality_history(history_path)
     history.append(entry)
     history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+    registry = RegistryStore(settings.data_dir / "registry.sqlite3")
+    artifact_id = registry.find_artifact_id_by_sha256(_full_sha256(quant_gguf))
+    if artifact_id is not None:
+        eval_id = hashlib.sha256(f"{artifact_id}:{fingerprint}".encode("utf-8")).hexdigest()
+        registry.add_evaluation(
+            eval_id=eval_id,
+            artifact_id=artifact_id,
+            eval_fingerprint=fingerprint,
+            ppl=ppl,
+            mean_kld=mean_kld,
+            same_top_p_pct=same_top_p,
+            status=status,
+            protocol={
+                "base_gguf_sha256": _full_sha256(base_gguf),
+                "eval_file_sha256": _full_sha256(eval_file),
+                "context_size": ctx_size,
+                "chunks": chunks,
+            },
+        )
 
     logger.info(
         "quality_eval_recorded",
