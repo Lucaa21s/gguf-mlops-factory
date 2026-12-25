@@ -446,6 +446,8 @@ class RegistryStore:
                 placeholders = ",".join("?" for _ in query.quant_types)
                 resource_filter += f" AND r.quant_type IN ({placeholders})"
                 params.extend(query.quant_types)
+            if query.measured_vram_only:
+                resource_filter += " AND r.measured = 1"
             clauses.append(resource_filter + ")")
         needs_eval = query.max_mean_kld is not None or query.min_same_top_p_pct is not None
         if needs_eval:
@@ -480,7 +482,9 @@ class RegistryStore:
         sql = (
             "SELECT c.*, "
             "(SELECT MIN(r.estimated_vram_mb) FROM resource_profiles r "
-            "WHERE r.model_id=c.model_id) AS min_estimated_vram_mb "
+            "WHERE r.model_id=c.model_id AND r.measured=0) AS min_estimated_vram_mb, "
+            "(SELECT MIN(r.estimated_vram_mb) FROM resource_profiles r "
+            "WHERE r.model_id=c.model_id AND r.measured=1) AS min_measured_vram_mb "
             "FROM capabilities c WHERE "
             + " AND ".join(clauses)
             + " ORDER BY c.model_id"
