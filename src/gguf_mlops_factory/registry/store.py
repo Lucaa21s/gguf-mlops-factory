@@ -468,6 +468,7 @@ class RegistryStore:
                 query.eval_file_sha256 is not None,
                 query.baseline_sha256 is not None,
                 query.eval_context_size is not None,
+                query.evaluation_status is not None,
             )
         )
         if needs_eval:
@@ -494,6 +495,9 @@ class RegistryStore:
             if query.eval_context_size is not None:
                 artifact_filters.append("json_extract(e.protocol_json, '$.context_size') = ?")
                 artifact_params.append(query.eval_context_size)
+            if query.evaluation_status is not None:
+                artifact_filters.append("e.status = ?")
+                artifact_params.append(query.evaluation_status)
             clauses.append(
                 f"EXISTS (SELECT 1 FROM {artifact_from} WHERE "
                 + " AND ".join(artifact_filters)
@@ -608,6 +612,10 @@ class RegistryStore:
                     if query.eval_context_size is not None and (
                         protocol is None
                         or protocol.get("context_size") != query.eval_context_size
+                    ):
+                        continue
+                    if query.evaluation_status is not None and (
+                        artifact["eval_status"] != query.evaluation_status
                     ):
                         continue
                     artifact["protocol"] = protocol
