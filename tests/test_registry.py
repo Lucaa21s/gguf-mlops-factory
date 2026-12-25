@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -253,3 +254,49 @@ def test_legacy_history_migration_resolves_artifacts_without_guessing(
         RegistryQuery(max_mean_kld=0.05, min_same_top_p_pct=95.0)
     )
     assert matches == []  # Capability metadata is intentionally not inferred by migration.
+
+
+
+def test_manifest_artifact_identity_is_immutable(store: RegistryStore) -> None:
+    manifest = _manifest()
+    store.register_manifest(manifest)
+    changed_file = manifest.files[0].model_copy(update={"sha256": "f" * 64})
+    changed_manifest = manifest.model_copy(update={"files": (changed_file,)})
+    with pytest.raises(ValueError, match="different content"):
+        store.register_manifest(changed_manifest)
+
+
+def test_schema_v1_is_migrated_to_v2(tmp_path: Path) -> None:
+    path = tmp_path / "registry.sqlite3"
+    RegistryStore(path)
+    with sqlite3.connect(path) as connection:
+        connection.execute("DROP INDEX idx_benchmarks_dedupe")
+        connection.execute("PRAGMA user_version = 1")
+
+    RegistryStore(path)
+    with sqlite3.connect(path) as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        index = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_benchmarks_dedupe'"
+        ).fetchone()
+    assert version == 2
+    assert index is not None
+
+
+def test_vram_profile_respects_context_size(store: RegistryStore) -> None:
+    store.upsert_capability(
+        ModelCapability(
+            model_id="org/context-model",
+            architecture="llama",
+            max_context=32768,
+        )
+    )
+    store.add_resource_profile(
+        model_id="org/context-model",
+        quant_type="Q4_K_M",
+        estimated_vram_mb=7000,
+        context_size=4096,
+    )
+    catalog = ModelCapabilityCatalog(store)
+    assert catalog.search(RegistryQuery(min_context=8192, max_vram_mb=8000)) == []
+    assert len(catalog.search(RegistryQuery(min_context=4096, max_vram_mb=8000))) == 1
