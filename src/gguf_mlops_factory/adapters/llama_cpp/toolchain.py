@@ -59,6 +59,8 @@ class ToolchainMixin:
                 ["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 check=True,
                 timeout=10,
             )
@@ -79,6 +81,7 @@ class ToolchainMixin:
             if shutil.which(tool) is None:
                 raise AdapterError(f"Required native build tool missing from PATH: {tool}")
 
+        checkout_changed = False
         settings.external_dir.mkdir(parents=True, exist_ok=True)
         if not self.repo_dir.exists():
             logger.info(
@@ -87,10 +90,14 @@ class ToolchainMixin:
                 target=str(self.repo_dir),
                 pin_commit=pin_commit,
             )
-            subprocess.run(
-                ["git", "clone", "--depth", "1", self.repo_url, str(self.repo_dir)],
-                check=True,
-            )
+            try:
+                subprocess.run(
+                    ["git", "clone", "--depth", "1", self.repo_url, str(self.repo_dir)],
+                    check=True,
+                )
+            except (subprocess.SubprocessError, OSError) as exc:
+                raise AdapterError(f"Failed to clone llama.cpp repository: {exc}") from exc
+            checkout_changed = True
         elif update and pin_commit is None:
             logger.info("llama_cpp_git_pull", target=str(self.repo_dir))
             try:
@@ -98,7 +105,7 @@ class ToolchainMixin:
                     ["git", "-C", str(self.repo_dir), "pull", "--ff-only"],
                     check=True,
                 )
-            except subprocess.SubprocessError as exc:
+            except (subprocess.SubprocessError, OSError) as exc:
                 raise AdapterError(f"Failed to update llama.cpp repository: {exc}") from exc
 
         if pin_commit is not None:
@@ -123,12 +130,18 @@ class ToolchainMixin:
                         ["git", "-C", str(self.repo_dir), "checkout", "--detach", pin_commit],
                         check=True,
                     )
-                except subprocess.SubprocessError as exc:
+                except (subprocess.SubprocessError, OSError) as exc:
                     raise AdapterError(
                         f"Failed to checkout llama.cpp commit '{pin_commit}': {exc}"
                     ) from exc
+                checkout_changed = True
 
-        if self._has_all_required_binaries() and not force_rebuild and not update:
+        if (
+            self._has_all_required_binaries()
+            and not force_rebuild
+            and not update
+            and not checkout_changed
+        ):
             return self.build_dir
 
         if shutil.which("nvcc") is None:
@@ -181,7 +194,7 @@ class ToolchainMixin:
         try:
             subprocess.run(configure_cmd, check=True)
             subprocess.run(build_cmd, check=True)
-        except subprocess.SubprocessError as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"Failed to compile llama.cpp with CUDA: {exc}") from exc
 
         return self.build_dir

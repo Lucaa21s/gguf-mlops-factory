@@ -33,8 +33,7 @@ def generate_imatrix(
 
     telemetry = SystemTelemetryAdapter()
     gpu, _ = telemetry.verify_headroom(enforce_ram_guard=False)
-    ctx_size, _ = _select_imatrix_ctx_and_layers(gpu["free_vram_mb"])
-    n_gpu_layers: int | None = None
+    ctx_size, n_gpu_layers = _select_imatrix_ctx_and_layers(gpu["free_vram_mb"])
 
     out_dir = settings.data_dir / "interim" / model_slug
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -1,11 +1,20 @@
 import hashlib
 import json
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.contracts import ParentArtifactRef
+from gguf_mlops_factory.core.exceptions import PipelineError
+from gguf_mlops_factory.core.fs import (
+    atomic_write_json,
+    compute_file_sha256,
+    validate_contained_file,
+    validate_repo_id,
+    validate_slug,
+)
 from gguf_mlops_factory.core.logging import logger
 from gguf_mlops_factory.features.acquisition import acquire_model
 from gguf_mlops_factory.features.calibration import build_calibration_corpus
@@ -33,11 +42,12 @@ class PipelineConfig:
 def _hash_optional_file(path: Path | None) -> str:
     if path is None or not path.exists() or not path.is_file():
         return "none"
-    hasher = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()[:16]
+    return compute_file_sha256(path, chunk_size=65536)[:16]
+
+
+def _check_cancelled(cancel_event: threading.Event | None, stage: str) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError(f"Pipeline cancelled before stage '{stage}'.")
 
 
 def compute_run_fingerprint(config: PipelineConfig, llama_cpp_commit: str | None) -> str:
@@ -59,8 +69,30 @@ def compute_run_fingerprint(config: PipelineConfig, llama_cpp_commit: str | None
 
 class PipelineOrchestrator:
     def __init__(self, config: PipelineConfig) -> None:
-        self.config = config
-        self.state_file = settings.data_dir / "state" / f"{config.model_slug}.json"
+        try:
+            safe_slug = validate_slug(config.model_slug, label="model_slug")
+            safe_repo = validate_repo_id(config.repo_id)
+            if config.external_corpus_path is not None:
+                validate_contained_file(
+                    config.external_corpus_path,
+                    allowed_roots=(settings.data_dir, settings.GGUF_FACTORY_ROOT),
+                    label="external_corpus_path",
+                )
+        except ValueError as exc:
+            raise PipelineError(str(exc)) from exc
+        self.config = PipelineConfig(
+            repo_id=safe_repo,
+            model_slug=safe_slug,
+            revision=config.revision,
+            outtype=config.outtype,
+            quant_types=config.quant_types,
+            use_imatrix=config.use_imatrix,
+            external_corpus_path=config.external_corpus_path,
+            hf_publish_repo_id=config.hf_publish_repo_id,
+            private=config.private,
+            enforce_ram_guard=config.enforce_ram_guard,
+        )
+        self.state_file = settings.data_dir / "state" / f"{safe_slug}.json"
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
 
     def _load_state(self) -> dict[str, str]:
@@ -75,9 +107,10 @@ class PipelineOrchestrator:
         return {}
 
     def _save_state(self, state: dict[str, str]) -> None:
-        self.state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        atomic_write_json(self.state_file, state)
 
-    def run(self) -> Path:
+    def run(self, cancel_event: threading.Event | None = None) -> Path:
+        _check_cancelled(cancel_event, "preflight")
         llama_commit = LlamaCppAdapter().get_repo_commit()
         fingerprint = compute_run_fingerprint(self.config, llama_cpp_commit=llama_commit)
 
@@ -108,6 +141,7 @@ class PipelineOrchestrator:
         self._save_state(state)
 
         # Stage 2: Acquisition
+        _check_cancelled(cancel_event, "acquisition")
         if "model_dir" in state and Path(state["model_dir"]).exists():
             model_dir = Path(state["model_dir"])
         else:
@@ -116,6 +150,7 @@ class PipelineOrchestrator:
             self._save_state(state)
 
         # Stage 3: Conversion
+        _check_cancelled(cancel_event, "conversion")
         same_outtype = state.get("base_outtype") == self.config.outtype.lower()
         if same_outtype and "base_gguf" in state and Path(state["base_gguf"]).exists():
             base_gguf = Path(state["base_gguf"])
@@ -139,6 +174,7 @@ class PipelineOrchestrator:
             self._save_state(state)
 
         # Stage 4 & 5: Official Model Calibration + Importance Matrix
+        _check_cancelled(cancel_event, "calibration")
         imatrix_path: Path | None = None
         if self.config.use_imatrix:
             if "imatrix_path" in state and Path(state["imatrix_path"]).exists():
@@ -158,6 +194,7 @@ class PipelineOrchestrator:
                 self._save_state(state)
 
         # Stage 6: Quantization
+        _check_cancelled(cancel_event, "quantization")
         quantized_files = quantize_model(
             base_gguf=base_gguf,
             model_slug=self.config.model_slug,
@@ -168,6 +205,7 @@ class PipelineOrchestrator:
         self._save_state(state)
 
         # Stage 7: Packaging & Publishing
+        _check_cancelled(cancel_event, "packaging")
         parents = [ParentArtifactRef(role="base_gguf", filename=base_gguf.name)]
         if imatrix_path is not None:
             parents.append(ParentArtifactRef(role="imatrix", filename=imatrix_path.name))

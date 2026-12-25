@@ -8,6 +8,7 @@ from typing import TypedDict
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import PipelineError
+from gguf_mlops_factory.core.fs import atomic_write_json, compute_file_sha256
 from gguf_mlops_factory.core.logging import logger
 from gguf_mlops_factory.registry import RegistryStore
 
@@ -46,19 +47,11 @@ def _fast_file_digest(path: Path) -> str:
 
 
 def _full_file_digest(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()[:16]
+    return compute_file_sha256(path, chunk_size=65536)[:16]
 
 
 def _full_sha256(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
+    return compute_file_sha256(path, chunk_size=65536)
 
 
 def compute_eval_fingerprint(
@@ -104,11 +97,15 @@ def _load_quality_history(history_path: Path) -> list[QualityEntry]:
         return []
     try:
         raw = json.loads(history_path.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            return [item for item in raw if isinstance(item, dict)]  # type: ignore[misc]
-    except json.JSONDecodeError:
-        pass
-    return []
+    except json.JSONDecodeError as exc:
+        raise PipelineError(
+            f"Corrupted quality history JSON at '{history_path}': {exc}"
+        ) from exc
+    if not isinstance(raw, list):
+        raise PipelineError(
+            f"Invalid quality history format at '{history_path}': expected a JSON list."
+        )
+    return [item for item in raw if isinstance(item, dict)]  # type: ignore[misc]
 
 
 def evaluate_quant_quality(
@@ -189,7 +186,7 @@ def evaluate_quant_quality(
     history_path = settings.evals_dir / "quality.json"
     history = _load_quality_history(history_path)
     history.append(entry)
-    history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+    atomic_write_json(history_path, history)
 
     registry = RegistryStore(settings.data_dir / "registry.sqlite3")
     artifact_id = registry.find_artifact_id_by_sha256(_full_sha256(quant_gguf))

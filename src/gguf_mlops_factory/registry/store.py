@@ -449,20 +449,6 @@ class RegistryStore:
         if query.validation_status is not None:
             clauses.append("c.validation_status = ?")
             params.append(query.validation_status)
-        if query.max_vram_mb is not None:
-            resource_filter = (
-                "EXISTS (SELECT 1 FROM resource_profiles r WHERE r.model_id=c.model_id "
-                "AND r.estimated_vram_mb <= ? "
-                "AND (r.context_size IS NULL OR r.context_size >= COALESCE(?, 1))"
-            )
-            params.extend((query.max_vram_mb, query.min_context))
-            if query.quant_types:
-                placeholders = ",".join("?" for _ in query.quant_types)
-                resource_filter += f" AND r.quant_type IN ({placeholders})"
-                params.extend(query.quant_types)
-            if query.measured_vram_only:
-                resource_filter += " AND r.measured = 1"
-            clauses.append(resource_filter + ")")
         needs_eval = any(
             (
                 query.max_mean_kld is not None,
@@ -476,12 +462,30 @@ class RegistryStore:
         if needs_eval:
             artifact_filters = ["b.model_id=c.model_id"]
             artifact_params: list[Any] = []
-            artifact_from = "artifacts a JOIN builds b ON b.build_id=a.build_id"
+            artifact_from = (
+                "artifacts a "
+                "JOIN builds b ON b.build_id=a.build_id "
+                "JOIN evaluations e ON e.artifact_id=a.artifact_id"
+            )
             if query.quant_types:
                 placeholders = ",".join("?" for _ in query.quant_types)
                 artifact_filters.append(f"a.quant_type IN ({placeholders})")
                 artifact_params.extend(query.quant_types)
-            artifact_from += " JOIN evaluations e ON e.artifact_id=a.artifact_id"
+            if query.max_vram_mb is not None:
+                resource_clauses = [
+                    "r.model_id=c.model_id",
+                    "r.quant_type=a.quant_type",
+                    "r.estimated_vram_mb <= ?",
+                    "(r.context_size IS NULL OR r.context_size >= COALESCE(?, 1))",
+                ]
+                artifact_params.extend((query.max_vram_mb, query.min_context))
+                if query.measured_vram_only:
+                    resource_clauses.append("r.measured = 1")
+                artifact_filters.append(
+                    "EXISTS (SELECT 1 FROM resource_profiles r WHERE "
+                    + " AND ".join(resource_clauses)
+                    + ")"
+                )
             if query.max_mean_kld is not None:
                 artifact_filters.append("e.mean_kld <= ?")
                 artifact_params.append(query.max_mean_kld)
@@ -506,7 +510,21 @@ class RegistryStore:
                 + ")"
             )
             params.extend(artifact_params)
-        elif query.quant_types:
+        elif query.max_vram_mb is not None:
+            resource_filter = (
+                "EXISTS (SELECT 1 FROM resource_profiles r WHERE r.model_id=c.model_id "
+                "AND r.estimated_vram_mb <= ? "
+                "AND (r.context_size IS NULL OR r.context_size >= COALESCE(?, 1))"
+            )
+            params.extend((query.max_vram_mb, query.min_context))
+            if query.quant_types:
+                placeholders = ",".join("?" for _ in query.quant_types)
+                resource_filter += f" AND r.quant_type IN ({placeholders})"
+                params.extend(query.quant_types)
+            if query.measured_vram_only:
+                resource_filter += " AND r.measured = 1"
+            clauses.append(resource_filter + ")")
+        if not needs_eval and query.quant_types:
             placeholders = ",".join("?" for _ in query.quant_types)
             clauses.append(
                 "EXISTS (SELECT 1 FROM json_each(c.available_quants_json) "
@@ -622,6 +640,8 @@ class RegistryStore:
                         continue
                     artifact["protocol"] = protocol
                     matching_artifacts.append(artifact)
+                if needs_eval and not matching_artifacts:
+                    continue
                 item["matching_artifacts"] = matching_artifacts
                 results.append(item)
         return results

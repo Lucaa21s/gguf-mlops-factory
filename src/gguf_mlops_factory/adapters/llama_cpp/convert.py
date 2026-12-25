@@ -77,7 +77,7 @@ class ConvertMixin:
         )
         try:
             subprocess.run(cmd, check=True)
-        except subprocess.SubprocessError as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"GGUF conversion failed: {exc}") from exc
         return out_file
 
@@ -112,6 +112,6 @@ class ConvertMixin:
         logger.info("llama_cpp_mmproj_start", model_dir=str(model_dir), out_file=str(out_file))
         try:
             subprocess.run(cmd, check=True)
-        except subprocess.SubprocessError as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"Multimodal projector conversion failed: {exc}") from exc
         return out_file

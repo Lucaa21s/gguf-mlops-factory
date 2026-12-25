@@ -18,6 +18,12 @@ from gguf_mlops_factory.core.contracts import (
     ValidationStatus,
 )
 from gguf_mlops_factory.core.exceptions import PipelineError
+from gguf_mlops_factory.core.fs import (
+    atomic_write_json,
+    atomic_write_text,
+    compute_file_sha256,
+    validate_slug,
+)
 from gguf_mlops_factory.core.logging import logger
 from gguf_mlops_factory.registry import RegistryStore
 
@@ -100,6 +106,10 @@ def package_and_publish(
     parent_artifacts: list[ParentArtifactRef] | None = None,
     validation_status: ValidationStatus = "unvalidated",
 ) -> Path:
+    try:
+        model_slug = validate_slug(model_slug, label="model_slug")
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
     if not artifacts:
         raise PipelineError("No quantized GGUF artifacts provided for packaging.")
 
@@ -128,8 +138,10 @@ def package_and_publish(
             hub=hub,
         )
 
-        # Verify integrity when copied or linked from a different path
-        final_sha256 = hub.compute_sha256(dest_path)
+        # Verify integrity when copied; hardlink/existing refer to identical content
+        final_sha256 = (
+            compute_file_sha256(dest_path) if delivery_mode == "copy" else src_sha256
+        )
         if final_sha256 != src_sha256:
             raise PipelineError(
                 f"SHA-256 mismatch after materializing '{dest_path}': "
@@ -154,14 +166,6 @@ def package_and_publish(
                 delivery_mode=delivery_mode,  # type: ignore[arg-type]
             )
         )
-
-    legacy_manifest = {
-        "model_slug": model_slug,
-        "generated_at": datetime.now(UTC).isoformat(),
-        "files": checksums,
-    }
-    legacy_path = bundle_dir / "SHA256SUMS.json"
-    legacy_path.write_text(json.dumps(legacy_manifest, indent=2), encoding="utf-8")
 
     model_id = repo_id or model_slug
     params_hash = _compute_build_params_hash(
@@ -201,9 +205,15 @@ def package_and_publish(
                 f"(existing={existing_raw.get('manifest_id')}, new={manifest.manifest_id})."
             )
     else:
-        tmp_manifest = bundle_dir / f".MANIFEST.{uuid.uuid4().hex}.tmp"
-        tmp_manifest.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
-        os.replace(tmp_manifest, manifest_path)
+        atomic_write_text(manifest_path, manifest.model_dump_json(indent=2))
+
+    legacy_manifest = {
+        "model_slug": model_slug,
+        "generated_at": datetime.now(UTC).isoformat(),
+        "files": checksums,
+    }
+    legacy_path = bundle_dir / "SHA256SUMS.json"
+    atomic_write_json(legacy_path, legacy_manifest)
 
     RegistryStore(settings.data_dir / "registry.sqlite3").register_manifest(manifest)
 

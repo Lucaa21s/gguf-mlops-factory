@@ -1,4 +1,3 @@
-import hashlib
 import os
 from pathlib import Path
 
@@ -6,6 +5,7 @@ from huggingface_hub import HfApi, create_repo, snapshot_download
 
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import AdapterError
+from gguf_mlops_factory.core.fs import compute_file_sha256, validate_repo_id
 from gguf_mlops_factory.core.logging import logger
 
 
@@ -15,8 +15,10 @@ class HfHubAdapter:
         self.api = HfApi(token=settings.HF_TOKEN)
 
     def download_model(self, repo_id: str, revision: str = "main") -> Path:
-        sanitized = repo_id.replace("/", "__")
+        safe_repo_id = validate_repo_id(repo_id)
+        sanitized = safe_repo_id.replace("/", "__")
         target_dir = settings.data_dir / "upstream" / sanitized
+        repo_id = safe_repo_id
         target_dir.mkdir(parents=True, exist_ok=True)
 
         logger.info("hf_download_start", repo_id=repo_id, revision=revision, target=str(target_dir))
@@ -33,13 +35,10 @@ class HfHubAdapter:
         return Path(downloaded_path)
 
     def compute_sha256(self, file_path: Path) -> str:
-        hasher = hashlib.sha256()
-        with file_path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                hasher.update(chunk)
-        return hasher.hexdigest()
+        return compute_file_sha256(file_path)
 
     def upload_bundle(self, bundle_dir: Path, repo_id: str, private: bool = True) -> str:
+        repo_id = validate_repo_id(repo_id)
         if not bundle_dir.exists() or not bundle_dir.is_dir():
             raise AdapterError(f"Bundle directory does not exist: {bundle_dir}")
 

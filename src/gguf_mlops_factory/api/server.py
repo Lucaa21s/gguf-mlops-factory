@@ -9,16 +9,25 @@ from typing import Any
 from pydantic import ValidationError
 
 from gguf_mlops_factory.api.jobs import JobManager
+from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.contracts import RegistryQuery
+from gguf_mlops_factory.core.fs import (
+    validate_contained_file,
+    validate_repo_id,
+    validate_slug,
+)
 from gguf_mlops_factory.registry.catalog import ModelCapabilityCatalog
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
+_SOCKET_TIMEOUT_SECONDS = 30.0
 
 
 class ControlPlaneServer(ThreadingHTTPServer):
     """Threading HTTP server holding references to catalog, jobs, and API key."""
 
     allow_reuse_address = True
+    daemon_threads = True
 
     def __init__(
         self,
@@ -35,6 +44,7 @@ class ControlPlaneServer(ThreadingHTTPServer):
 
 class _ControlPlaneHandler(BaseHTTPRequestHandler):
     server: ControlPlaneServer
+    timeout = _SOCKET_TIMEOUT_SECONDS
 
     def log_message(self, format: str, *args: object) -> None:
         # Silence default stderr HTTP access logging in tests/embedded runs.
@@ -55,10 +65,19 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length header."})
             return None
-        if length <= 0:
+        if length < 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Negative Content-Length header."})
+            return None
+        if length > _MAX_BODY_BYTES:
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": f"Request body exceeds maximum size of {_MAX_BODY_BYTES} bytes."},
+            )
+            return None
+        if length == 0:
             return {}
         try:
-            parsed = json.loads(self.rfile.read(length).decode())
+            parsed = json.loads(self.rfile.read(length).decode("utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid JSON request body."})
             return None
@@ -147,6 +166,32 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
             if not isinstance(model_slug, str) or not model_slug.strip():
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'model_slug' is required."})
                 return
+            try:
+                safe_repo_id = validate_repo_id(repo_id)
+                safe_model_slug = validate_slug(model_slug, label="model_slug")
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            raw_corpus = body.get("external_corpus_path")
+            safe_corpus_path: str | None = None
+            if raw_corpus is not None:
+                if not isinstance(raw_corpus, str):
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "'external_corpus_path' must be a string."},
+                    )
+                    return
+                try:
+                    safe_corpus_path = str(
+                        validate_contained_file(
+                            raw_corpus,
+                            allowed_roots=(settings.data_dir, settings.GGUF_FACTORY_ROOT),
+                            label="external_corpus_path",
+                        )
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
             quant_types = body.get("quant_types")
             if quant_types is not None and not (
                 isinstance(quant_types, list) and all(isinstance(q, str) for q in quant_types)
@@ -157,16 +202,12 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
                 )
                 return
             job = self.server.job_manager.submit(
-                repo_id=repo_id.strip(),
-                model_slug=model_slug.strip(),
+                repo_id=safe_repo_id,
+                model_slug=safe_model_slug,
                 quant_types=quant_types,
                 outtype=str(body.get("outtype", "bf16")),
                 use_imatrix=bool(body.get("use_imatrix", True)),
-                external_corpus_path=(
-                    str(body["external_corpus_path"])
-                    if body.get("external_corpus_path") is not None
-                    else None
-                ),
+                external_corpus_path=safe_corpus_path,
                 enforce_ram_guard=bool(body.get("enforce_ram_guard", True)),
             )
             self._send_json(HTTPStatus.ACCEPTED, job.to_dict())

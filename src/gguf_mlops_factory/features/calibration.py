@@ -5,6 +5,11 @@ from typing import Any
 
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import PipelineError
+from gguf_mlops_factory.core.fs import (
+    atomic_write_text,
+    validate_contained_file,
+    validate_slug,
+)
 from gguf_mlops_factory.core.logging import logger
 
 
@@ -111,6 +116,11 @@ def build_calibration_corpus(
     min_chars: int = 24576,
     external_corpus_path: Path | None = None,
 ) -> Path:
+    try:
+        model_slug = validate_slug(model_slug, label="model_slug")
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
+
     if not model_dir.exists() or not model_dir.is_dir():
         raise PipelineError(f"Model directory not found for calibration: {model_dir}")
 
@@ -119,16 +129,20 @@ def build_calibration_corpus(
     corpus_path = cal_dir / f"{model_slug}_calibration.txt"
 
     if external_corpus_path is not None:
-        if not external_corpus_path.exists() or not external_corpus_path.is_file():
-            raise PipelineError(
-                f"External calibration corpus not found: {external_corpus_path}"
+        try:
+            validated_corpus = validate_contained_file(
+                external_corpus_path,
+                allowed_roots=(settings.data_dir, settings.GGUF_FACTORY_ROOT),
+                label="external_corpus_path",
             )
-        external_text = external_corpus_path.read_text(encoding="utf-8")
+        except ValueError as exc:
+            raise PipelineError(str(exc)) from exc
+        external_text = validated_corpus.read_text(encoding="utf-8")
         if not external_text.strip():
             raise PipelineError(
-                f"External calibration corpus is empty: {external_corpus_path}"
+                f"External calibration corpus is empty: {validated_corpus}"
             )
-        corpus_path.write_text(external_text, encoding="utf-8")
+        atomic_write_text(corpus_path, external_text)
         logger.info(
             "calibration_corpus_external",
             source=str(external_corpus_path),
@@ -262,7 +276,7 @@ def build_calibration_corpus(
         cycle += 1
 
     corpus_text = "\n\n---\n\n".join(expanded) + "\n"
-    corpus_path.write_text(corpus_text, encoding="utf-8")
+    atomic_write_text(corpus_path, corpus_text)
 
     logger.info(
         "calibration_corpus_built",

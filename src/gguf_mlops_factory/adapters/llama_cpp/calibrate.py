@@ -83,7 +83,7 @@ class CalibrateMixin:
         )
         try:
             subprocess.run(cmd, check=True)
-        except subprocess.SubprocessError as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"Importance matrix calculation failed: {exc}") from exc
         return out_imatrix
 
@@ -158,7 +158,7 @@ class CalibrateMixin:
         )
         try:
             subprocess.run(cmd, check=True)
-        except subprocess.SubprocessError as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"Quantization to {quant_type} failed: {exc}") from exc
         return output_gguf
 
@@ -204,7 +204,14 @@ class CalibrateMixin:
             kl_divergence_base=str(kl_divergence_base) if kl_divergence_base else None,
         )
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        except subprocess.SubprocessError as exc:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-perplexity execution failed: {exc}") from exc
         return f"{proc.stdout}\n{proc.stderr}".strip()

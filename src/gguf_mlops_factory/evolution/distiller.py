@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from gguf_mlops_factory.core.config import settings
+from gguf_mlops_factory.core.fs import atomic_write_text, validate_slug
 from gguf_mlops_factory.core.logging import logger
 
 
@@ -32,25 +33,26 @@ def distill_lesson_to_agents(
 
     existing = target_file.read_text(encoding="utf-8") if target_file.exists() else header
     if rule_title not in existing:
-        target_file.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
+        atomic_write_text(target_file, existing.rstrip() + "\n" + entry)
         logger.info(event_name, rule_title=rule_title, target=str(target_file))
 
     return target_file
 
 
 def distill_skill_module(skill_slug: str, description: str, instructions: str) -> Path:
-    skill_dir = settings.GGUF_FACTORY_ROOT / ".github" / "skills" / skill_slug
+    safe_slug = validate_slug(skill_slug, label="skill_slug")
+    skill_dir = settings.GGUF_FACTORY_ROOT / ".github" / "skills" / safe_slug
     skill_dir.mkdir(parents=True, exist_ok=True)
     skill_file = skill_dir / "SKILL.md"
 
     content = (
         f"---\n"
-        f"name: {skill_slug}\n"
+        f"name: {safe_slug}\n"
         f"description: {description.strip()}\n"
         f"---\n\n"
-        f"# {skill_slug}\n\n"
+        f"# {safe_slug}\n\n"
         f"{instructions.strip()}\n"
     )
-    skill_file.write_text(content, encoding="utf-8")
-    logger.info("distilled_skill_module", skill_slug=skill_slug, path=str(skill_file))
+    atomic_write_text(skill_file, content)
+    logger.info("distilled_skill_module", skill_slug=safe_slug, path=str(skill_file))
     return skill_file

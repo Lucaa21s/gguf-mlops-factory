@@ -1,3 +1,4 @@
+import os
 import subprocess
 from pathlib import Path
 
@@ -46,8 +47,15 @@ class ServeMixin:
             kv_cache_type=kv_cache_type,
         )
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        except subprocess.SubprocessError as exc:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-bench execution failed: {exc}") from exc
         return proc.stdout
 
@@ -163,8 +171,8 @@ class ServeMixin:
         if chat_template_file is not None:
             cmd.extend(["--chat-template-file", str(chat_template_file)])
 
-        if api_key:
-            cmd.extend(["--api-key", api_key])
+        # API keys are injected via the LLAMA_API_KEY env var in serve() to avoid argv leaks.
+        _ = api_key
 
         if disk_cache_dir is not None:
             cmd.extend(
@@ -252,7 +260,10 @@ class ServeMixin:
             ctx_size=ctx_size,
             disk_cache_dir=str(resolved_cache_dir),
         )
+        child_env = os.environ.copy()
+        if api_key:
+            child_env["LLAMA_API_KEY"] = api_key
         try:
-            subprocess.run(cmd, check=True)
-        except subprocess.SubprocessError as exc:
+            subprocess.run(cmd, env=child_env, check=True)
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-server execution failed: {exc}") from exc

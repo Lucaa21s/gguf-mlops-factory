@@ -39,8 +39,15 @@ class ToolsMixin:
         ]
         logger.info("llama_cpp_fit_params_start", model=str(model_gguf), ctx_size=ctx_size)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        except subprocess.SubprocessError as exc:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-fit-params failed: {exc}") from exc
         return f"{proc.stdout}\n{proc.stderr}".strip()
 
@@ -70,8 +77,15 @@ class ToolsMixin:
         ]
         logger.info("llama_cpp_batched_bench_start", model=str(model_gguf), n_pl=n_pl)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        except subprocess.SubprocessError as exc:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-batched-bench failed: {exc}") from exc
         return proc.stdout
 
@@ -91,7 +105,7 @@ class ToolsMixin:
         logger.info("llama_cpp_gguf_split_start", input=str(input_gguf), size=split_max_size)
         try:
             subprocess.run(cmd, check=True)
-        except subprocess.SubprocessError as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-gguf-split (--split) failed: {exc}") from exc
         return output_prefix
 
@@ -102,7 +116,7 @@ class ToolsMixin:
         logger.info("llama_cpp_gguf_merge_start", first_shard=str(first_shard))
         try:
             subprocess.run(cmd, check=True)
-        except subprocess.SubprocessError as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-gguf-split (--merge) failed: {exc}") from exc
         return output_gguf
 
@@ -140,7 +154,7 @@ class ToolsMixin:
         logger.info("llama_cpp_cli_start", model=str(model_gguf), single_turn=prompt is not None)
         try:
             subprocess.run(cmd, check=True)
-        except subprocess.SubprocessError as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-cli failed: {exc}") from exc
 
     def run_completion(
@@ -177,8 +191,15 @@ class ToolsMixin:
         ]
         logger.info("llama_cpp_completion_start", model=str(model_gguf), n_predict=n_predict)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        except subprocess.SubprocessError as exc:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-completion failed: {exc}") from exc
         return proc.stdout
 
@@ -211,7 +232,7 @@ class ToolsMixin:
         )
         try:
             subprocess.run(cmd, check=True)
-        except subprocess.SubprocessError as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-export-lora failed: {exc}") from exc
         return output_gguf
 
@@ -246,6 +267,6 @@ class ToolsMixin:
         logger.info("llama_cpp_cvector_start", model=str(model_gguf), output=str(output_gguf))
         try:
             subprocess.run(cmd, check=True)
-        except subprocess.SubprocessError as exc:
+        except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-cvector-generator failed: {exc}") from exc
         return output_gguf

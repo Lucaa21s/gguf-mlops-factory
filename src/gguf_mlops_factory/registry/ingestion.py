@@ -2,9 +2,10 @@
 
 import hashlib
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from gguf_mlops_factory.core.contracts import ArtifactManifest
+from gguf_mlops_factory.core.fs import compute_file_sha256
 from gguf_mlops_factory.registry.store import RegistryStore
 
 
@@ -16,12 +17,26 @@ def ingest_manifest(manifest_path: Path, store: RegistryStore) -> ArtifactManife
 
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _normalize_legacy_path(raw_path: str) -> Path:
+    if "\\" in raw_path:
+        win_path = PureWindowsPath(raw_path)
+        return Path(*win_path.parts)
+    return Path(raw_path)
+
+
+def _derive_legacy_fingerprint(entry: dict[str, object], artifact_sha256: str) -> str:
+    payload = "|".join(
+        [
+            "legacy",
+            str(entry.get("timestamp", "")),
+            str(entry.get("model_name", "")),
+            str(entry.get("quant_type", "")),
+            str(entry.get("mean_kld", "")),
+            str(entry.get("same_top_p_pct", "")),
+            artifact_sha256,
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
 def migrate_legacy_history(evals_dir: Path, store: RegistryStore) -> dict[str, int]:
@@ -39,15 +54,19 @@ def migrate_legacy_history(evals_dir: Path, store: RegistryStore) -> dict[str, i
                 if not isinstance(entry, dict):
                     imported["skipped"] += 1
                     continue
-                model_path = Path(str(entry.get("model_path", "")))
+                raw_model_path = str(entry.get("model_path", ""))
+                model_path = _normalize_legacy_path(raw_model_path)
                 if not model_path.is_file():
                     imported["skipped"] += 1
                     continue
-                artifact_id = store.find_artifact_id_by_sha256(_sha256(model_path))
-                fingerprint = str(entry.get("eval_fingerprint", ""))
-                if artifact_id is None or not fingerprint:
+                artifact_sha256 = compute_file_sha256(model_path, chunk_size=65536)
+                artifact_id = store.find_artifact_id_by_sha256(artifact_sha256)
+                if artifact_id is None:
                     imported["skipped"] += 1
                     continue
+                fingerprint = str(entry.get("eval_fingerprint") or "").strip()
+                if not fingerprint:
+                    fingerprint = _derive_legacy_fingerprint(entry, artifact_sha256)
                 eval_id = hashlib.sha256(
                     f"{artifact_id}:{fingerprint}".encode()
                 ).hexdigest()

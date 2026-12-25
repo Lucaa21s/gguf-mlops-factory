@@ -77,6 +77,9 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-q"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "hardware: tests requiring live NVIDIA GPU / Windows CIM hardware telemetry",
+]
 
 [tool.poe.tasks]
 check = { shell = "ruff check . && mypy src tests && pytest" }

@@ -299,7 +299,7 @@ def cmd_serve(
             image_min_tokens=image_min_tokens,
             image_max_tokens=image_max_tokens,
             chat_template_file=chat_template_file,
-            api_key=api_key,
+            api_key=api_key if api_key is not None else settings.LLAMA_API_KEY,
         )
     except AppError as exc:
         console.print(f"[bold red]Serve Failed:[/bold red] {exc}")

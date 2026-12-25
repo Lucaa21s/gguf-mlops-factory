@@ -1,4 +1,3 @@
-import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -9,6 +8,7 @@ from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.adapters.telemetry import SystemTelemetryAdapter
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import AdapterError, PipelineError
+from gguf_mlops_factory.core.fs import atomic_write_json, compute_file_sha256
 from gguf_mlops_factory.core.interfaces import BenchmarkEntry
 from gguf_mlops_factory.core.logging import logger
 from gguf_mlops_factory.evolution.distiller import distill_lesson_to_agents
@@ -20,11 +20,15 @@ def _load_history(history_path: Path) -> list[BenchmarkEntry]:
         return []
     try:
         raw = json.loads(history_path.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            return [item for item in raw if isinstance(item, dict)]  # type: ignore[misc]
-    except json.JSONDecodeError:
-        pass
-    return []
+    except json.JSONDecodeError as exc:
+        raise PipelineError(
+            f"Corrupted benchmark history JSON at '{history_path}': {exc}"
+        ) from exc
+    if not isinstance(raw, list):
+        raise PipelineError(
+            f"Invalid benchmark history format at '{history_path}': expected a JSON list."
+        )
+    return [item for item in raw if isinstance(item, dict)]  # type: ignore[misc]
 
 
 def _check_regression_and_distill(
@@ -128,14 +132,12 @@ def run_empirical_benchmark(
 
     _check_regression_and_distill(history=history, new_entries=new_entries)
     history.extend(new_entries)
-    history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+    atomic_write_json(history_path, history)
 
-    digest = hashlib.sha256()
-    with model_gguf.open("rb") as artifact_file:
-        for chunk in iter(lambda: artifact_file.read(65536), b""):
-            digest.update(chunk)
     registry = RegistryStore(settings.data_dir / "registry.sqlite3")
-    artifact_id = registry.find_artifact_id_by_sha256(digest.hexdigest())
+    artifact_id = registry.find_artifact_id_by_sha256(
+        compute_file_sha256(model_gguf, chunk_size=65536)
+    )
     gpu_name: str | None = None
     driver_version: str | None = None
     try:
