@@ -150,16 +150,18 @@ class RegistryStore:
                     f"Build '{manifest.build_id}' is already bound to another immutable manifest."
                 )
             for item in manifest.files:
+                registry_artifact_id = f"{manifest.build_id}:{item.artifact_id}"
                 existing_artifact = connection.execute(
                     "SELECT sha256, build_id FROM artifacts WHERE artifact_id=?",
-                    (item.artifact_id,),
+                    (registry_artifact_id,),
                 ).fetchone()
                 if existing_artifact is not None and (
                     existing_artifact["sha256"] != item.sha256
                     or existing_artifact["build_id"] != manifest.build_id
                 ):
                     raise ValueError(
-                        f"Artifact ID '{item.artifact_id}' is already bound to different content."
+                        f"Artifact ID '{item.artifact_id}' is already bound to different content "
+                        "within this build."
                     )
             connection.execute(
                 """
@@ -198,7 +200,7 @@ class RegistryStore:
                     ON CONFLICT(artifact_id) DO NOTHING
                     """,
                     (
-                        item.artifact_id,
+                        f"{manifest.build_id}:{item.artifact_id}",
                         manifest.build_id,
                         item.filename,
                         item.role,
