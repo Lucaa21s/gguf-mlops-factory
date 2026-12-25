@@ -109,9 +109,43 @@ def build_calibration_corpus(
     model_slug: str = "default",
     extra_blocks: list[str] | None = None,
     min_chars: int = 24576,
+    external_corpus_path: Path | None = None,
 ) -> Path:
     if not model_dir.exists() or not model_dir.is_dir():
         raise PipelineError(f"Model directory not found for calibration: {model_dir}")
+
+    cal_dir = settings.data_dir / "calibration"
+    cal_dir.mkdir(parents=True, exist_ok=True)
+    corpus_path = cal_dir / f"{model_slug}_calibration.txt"
+
+    if external_corpus_path is not None:
+        if not external_corpus_path.exists() or not external_corpus_path.is_file():
+            raise PipelineError(
+                f"External calibration corpus not found: {external_corpus_path}"
+            )
+        external_text = external_corpus_path.read_text(encoding="utf-8")
+        if not external_text.strip():
+            raise PipelineError(
+                f"External calibration corpus is empty: {external_corpus_path}"
+            )
+        corpus_path.write_text(external_text, encoding="utf-8")
+        logger.info(
+            "calibration_corpus_external",
+            source=str(external_corpus_path),
+            corpus_path=str(corpus_path),
+            model_slug=model_slug,
+            bytes_written=corpus_path.stat().st_size,
+        )
+        return corpus_path
+
+    logger.warning(
+        "calibration_corpus_synthetic_fallback",
+        model_slug=model_slug,
+        hint=(
+            "Provide external_corpus_path with a real diverse dataset (e.g. wikitext-2) "
+            "for representative imatrix calibration, especially on hybrid models."
+        ),
+    )
 
     config_data = _read_json_safe(model_dir / "config.json")
     gen_data = _read_json_safe(model_dir / "generation_config.json")
@@ -227,9 +261,6 @@ def build_calibration_corpus(
                 break
         cycle += 1
 
-    cal_dir = settings.data_dir / "calibration"
-    cal_dir.mkdir(parents=True, exist_ok=True)
-    corpus_path = cal_dir / f"{model_slug}_calibration.txt"
     corpus_text = "\n\n---\n\n".join(expanded) + "\n"
     corpus_path.write_text(corpus_text, encoding="utf-8")
 

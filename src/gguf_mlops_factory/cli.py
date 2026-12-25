@@ -222,6 +222,37 @@ def cmd_serve(
         Path | None,
         typer.Option("--mmproj", help="Optional multimodal projector GGUF path."),
     ] = None,
+    image_min_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--image-min-tokens",
+            help="Minimum image tokens for vision grounding (e.g. 1024 for Qwen-VL).",
+        ),
+    ] = None,
+    image_max_tokens: Annotated[
+        int | None,
+        typer.Option(
+            "--image-max-tokens",
+            help="Maximum image tokens for vision models (e.g. 4096 for Qwen-VL).",
+        ),
+    ] = None,
+    chat_template_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--chat-template-file",
+            help=(
+                "Optional Jinja chat template file "
+                "(e.g. external/llama.cpp/models/templates/*.jinja)."
+            ),
+        ),
+    ] = None,
+    api_key: Annotated[
+        str | None,
+        typer.Option(
+            "--api-key",
+            help="Optional API key required by llama-server (recommended beyond localhost).",
+        ),
+    ] = None,
 ) -> None:
     try:
         adapter = LlamaCppAdapter()
@@ -244,6 +275,10 @@ def cmd_serve(
             draft_max=draft_max,
             draft_min=draft_min,
             mmproj=mmproj,
+            image_min_tokens=image_min_tokens,
+            image_max_tokens=image_max_tokens,
+            chat_template_file=chat_template_file,
+            api_key=api_key,
         )
     except AppError as exc:
         console.print(f"[bold red]Serve Failed:[/bold red] {exc}")

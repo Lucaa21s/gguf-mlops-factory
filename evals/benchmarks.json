@@ -22,5 +22,101 @@
     "depth": 16384,
     "pp_tok_s": 2590.96,
     "tg_tok_s": 110.57
+  },
+  {
+    "timestamp": "2026-12-24T23:30:02.393977+00:00",
+    "model_name": "Qwen2.5-7B-Instruct",
+    "quant_type": "IQ4_XS",
+    "depth": 0,
+    "pp_tok_s": 2714.72,
+    "tg_tok_s": 76.94
+  },
+  {
+    "timestamp": "2026-12-24T23:30:02.393977+00:00",
+    "model_name": "Qwen2.5-7B-Instruct",
+    "quant_type": "IQ4_XS",
+    "depth": 4096,
+    "pp_tok_s": 2262.77,
+    "tg_tok_s": 66.25
+  },
+  {
+    "timestamp": "2026-12-24T23:30:02.393977+00:00",
+    "model_name": "Qwen2.5-7B-Instruct",
+    "quant_type": "IQ4_XS",
+    "depth": 16384,
+    "pp_tok_s": 1527.32,
+    "tg_tok_s": 47.81
+  },
+  {
+    "timestamp": "2026-12-24T23:31:13.894533+00:00",
+    "model_name": "Qwen2.5-7B-Instruct",
+    "quant_type": "Q4_K_M",
+    "depth": 0,
+    "pp_tok_s": 2382.11,
+    "tg_tok_s": 67.01
+  },
+  {
+    "timestamp": "2026-12-24T23:31:13.894533+00:00",
+    "model_name": "Qwen2.5-7B-Instruct",
+    "quant_type": "Q4_K_M",
+    "depth": 4096,
+    "pp_tok_s": 2035.76,
+    "tg_tok_s": 57.95
+  },
+  {
+    "timestamp": "2026-12-24T23:31:13.894533+00:00",
+    "model_name": "Qwen2.5-7B-Instruct",
+    "quant_type": "Q4_K_M",
+    "depth": 16384,
+    "pp_tok_s": 1378.32,
+    "tg_tok_s": 43.07
+  },
+  {
+    "timestamp": "2026-12-25T00:01:34.139428+00:00",
+    "model_name": "Qwen3-VL-8B-Instruct",
+    "quant_type": "IQ4_XS",
+    "depth": 0,
+    "pp_tok_s": 2276.24,
+    "tg_tok_s": 68.99
+  },
+  {
+    "timestamp": "2026-12-25T00:01:34.139428+00:00",
+    "model_name": "Qwen3-VL-8B-Instruct",
+    "quant_type": "IQ4_XS",
+    "depth": 4096,
+    "pp_tok_s": 1874.09,
+    "tg_tok_s": 56.92
+  },
+  {
+    "timestamp": "2026-12-25T00:01:34.139428+00:00",
+    "model_name": "Qwen3-VL-8B-Instruct",
+    "quant_type": "IQ4_XS",
+    "depth": 16384,
+    "pp_tok_s": 1226.68,
+    "tg_tok_s": 37.93
+  },
+  {
+    "timestamp": "2026-12-25T00:45:47.961897+00:00",
+    "model_name": "Qwen3.5-9B",
+    "quant_type": "IQ4_XS",
+    "depth": 0,
+    "pp_tok_s": 2253.18,
+    "tg_tok_s": 64.16
+  },
+  {
+    "timestamp": "2026-12-25T00:45:47.961897+00:00",
+    "model_name": "Qwen3.5-9B",
+    "quant_type": "IQ4_XS",
+    "depth": 4096,
+    "pp_tok_s": 2141.6,
+    "tg_tok_s": 62.17
+  },
+  {
+    "timestamp": "2026-12-25T00:45:47.961897+00:00",
+    "model_name": "Qwen3.5-9B",
+    "quant_type": "IQ4_XS",
+    "depth": 16384,
+    "pp_tok_s": 1869.33,
+    "tg_tok_s": 56.95
   }
 ]

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 from datetime import UTC, datetime
@@ -9,9 +10,12 @@ from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.logging import logger
 
-_PPL_RE = re.compile(r"(?:Final estimate:\s*PPL\s*=|Mean\s+PPL\(Q\):)\s*([0-9]+(?:\.[0-9]+)?)")
+_PPL_RE = re.compile(r"Final estimate:\s*PPL\s*=\s*([0-9]+(?:\.[0-9]+)?)")
+_MEAN_PPL_Q_RE = re.compile(r"Mean\s+PPL\(Q\):\s*([0-9]+(?:\.[0-9]+)?)")
 _MEAN_KLD_RE = re.compile(r"Mean\s+KLD:\s*([0-9]+(?:\.[0-9]+)?)")
 _TOP_P_RE = re.compile(r"Same\s+top\s+p:\s*([0-9]+(?:\.[0-9]+)?)[^\n%]*%")
+
+_SAMPLE_BYTES = 1024 * 1024  # 1 MiB head/tail fingerprint sample for large GGUFs
 
 
 class QualityEntry(TypedDict):
@@ -23,10 +27,50 @@ class QualityEntry(TypedDict):
     mean_kld: float | None
     same_top_p_pct: float | None
     status: str
+    eval_fingerprint: str
+
+
+def _fast_file_digest(path: Path) -> str:
+    """Compute a fast deterministic digest for large binary GGUF files."""
+    stat = path.stat()
+    hasher = hashlib.sha256()
+    hasher.update(str(stat.st_size).encode("utf-8"))
+    hasher.update(str(stat.st_mtime_ns).encode("utf-8"))
+    with path.open("rb") as fh:
+        hasher.update(fh.read(_SAMPLE_BYTES))
+        if stat.st_size > _SAMPLE_BYTES * 2:
+            fh.seek(-_SAMPLE_BYTES, 2)
+            hasher.update(fh.read(_SAMPLE_BYTES))
+    return hasher.hexdigest()[:16]
+
+
+def _full_file_digest(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()[:16]
+
+
+def compute_eval_fingerprint(
+    base_gguf: Path,
+    eval_file: Path,
+    ctx_size: int,
+    chunks: int | None,
+) -> str:
+    payload = "|".join(
+        [
+            f"base={_fast_file_digest(base_gguf)}",
+            f"eval={_full_file_digest(eval_file)}",
+            f"ctx={ctx_size}",
+            f"chunks={chunks if chunks is not None else 'all'}",
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
 def parse_perplexity_output(raw_output: str) -> tuple[float | None, float | None, float | None]:
-    ppl_match = _PPL_RE.search(raw_output)
+    ppl_match = _PPL_RE.search(raw_output) or _MEAN_PPL_Q_RE.search(raw_output)
     kld_match = _MEAN_KLD_RE.search(raw_output)
     top_p_match = _TOP_P_RE.search(raw_output)
 
@@ -79,18 +123,35 @@ def evaluate_quant_quality(
     adapter = LlamaCppAdapter()
     adapter.ensure_built()
 
+    fingerprint = compute_eval_fingerprint(
+        base_gguf=base_gguf,
+        eval_file=eval_file,
+        ctx_size=ctx_size,
+        chunks=chunks,
+    )
     cache_dir = settings.data_dir / "interim" / model_name
     cache_dir.mkdir(parents=True, exist_ok=True)
-    logits_file = cache_dir / f"{model_name}.baseline.logits"
+    logits_file = cache_dir / f"{model_name}.{fingerprint}.baseline.logits"
 
     if not logits_file.exists():
-        logger.info("quality_baseline_logits_start", base_gguf=str(base_gguf))
+        logger.info(
+            "quality_baseline_logits_start",
+            base_gguf=str(base_gguf),
+            eval_fingerprint=fingerprint,
+            logits_file=str(logits_file),
+        )
         adapter.run_perplexity(
             model_gguf=base_gguf,
             eval_file=eval_file,
             ctx_size=ctx_size,
             save_all_logits=logits_file,
             chunks=chunks,
+        )
+    else:
+        logger.info(
+            "quality_baseline_logits_cache_hit",
+            eval_fingerprint=fingerprint,
+            logits_file=str(logits_file),
         )
 
     raw_output = adapter.run_perplexity(
@@ -112,6 +173,7 @@ def evaluate_quant_quality(
         mean_kld=mean_kld,
         same_top_p_pct=same_top_p,
         status=status,
+        eval_fingerprint=fingerprint,
     )
 
     settings.evals_dir.mkdir(parents=True, exist_ok=True)
@@ -127,5 +189,6 @@ def evaluate_quant_quality(
         ppl=ppl,
         mean_kld=mean_kld,
         status=status,
+        eval_fingerprint=fingerprint,
     )
     return entry

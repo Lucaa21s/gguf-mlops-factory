@@ -61,4 +61,4 @@ class HfHubAdapter:
         except Exception as exc:
             raise AdapterError(f"Failed to upload bundle to '{repo_id}': {exc}") from exc
 
-        return f"https://huggingface.co{repo_id.lstrip('/')}"
+        return f"https://huggingface.co/{repo_id.lstrip('/')}"

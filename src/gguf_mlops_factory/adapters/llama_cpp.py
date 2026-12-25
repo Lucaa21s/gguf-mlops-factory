@@ -52,12 +52,29 @@ class LlamaCppAdapter:
                 return False
         return True
 
+    def get_repo_commit(self) -> str | None:
+        if not self.repo_dir.exists() or shutil.which("git") is None:
+            return None
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+            sha = proc.stdout.strip()
+            return sha or None
+        except (subprocess.SubprocessError, OSError):
+            return None
+
     def ensure_built(
         self,
         force_rebuild: bool = False,
         update: bool = False,
         fa_all_quants: bool = False,
         fa_quants: str | None = None,
+        pin_commit: str | None = None,
     ) -> Path:
         for tool in ("git", "cmake"):
             if shutil.which(tool) is None:
@@ -65,12 +82,17 @@ class LlamaCppAdapter:
 
         settings.external_dir.mkdir(parents=True, exist_ok=True)
         if not self.repo_dir.exists():
-            logger.info("llama_cpp_clone", repo_url=self.repo_url, target=str(self.repo_dir))
+            logger.info(
+                "llama_cpp_clone",
+                repo_url=self.repo_url,
+                target=str(self.repo_dir),
+                pin_commit=pin_commit,
+            )
             subprocess.run(
                 ["git", "clone", "--depth", "1", self.repo_url, str(self.repo_dir)],
                 check=True,
             )
-        elif update:
+        elif update and pin_commit is None:
             logger.info("llama_cpp_git_pull", target=str(self.repo_dir))
             try:
                 subprocess.run(
@@ -79,6 +101,33 @@ class LlamaCppAdapter:
                 )
             except subprocess.SubprocessError as exc:
                 raise AdapterError(f"Failed to update llama.cpp repository: {exc}") from exc
+
+        if pin_commit is not None:
+            current = self.get_repo_commit()
+            if current is None or not current.startswith(pin_commit):
+                logger.info("llama_cpp_checkout_commit", pin_commit=pin_commit)
+                try:
+                    subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(self.repo_dir),
+                            "fetch",
+                            "--depth",
+                            "1",
+                            "origin",
+                            pin_commit,
+                        ],
+                        check=True,
+                    )
+                    subprocess.run(
+                        ["git", "-C", str(self.repo_dir), "checkout", "--detach", pin_commit],
+                        check=True,
+                    )
+                except subprocess.SubprocessError as exc:
+                    raise AdapterError(
+                        f"Failed to checkout llama.cpp commit '{pin_commit}': {exc}"
+                    ) from exc
 
         if self._has_all_required_binaries() and not force_rebuild and not update:
             return self.build_dir
@@ -506,6 +555,10 @@ class LlamaCppAdapter:
         draft_max: int = 8,
         draft_min: int = 2,
         mmproj: Path | None = None,
+        image_min_tokens: int | None = None,
+        image_max_tokens: int | None = None,
+        chat_template_file: Path | None = None,
+        api_key: str | None = None,
         disk_cache_dir: Path | None = None,
         disk_cache_max_size: int = 4096,
     ) -> list[str]:
@@ -584,6 +637,18 @@ class LlamaCppAdapter:
         if mmproj is not None:
             cmd.extend(["--mmproj", str(mmproj)])
 
+        if image_min_tokens is not None:
+            cmd.extend(["--image-min-tokens", str(image_min_tokens)])
+
+        if image_max_tokens is not None:
+            cmd.extend(["--image-max-tokens", str(image_max_tokens)])
+
+        if chat_template_file is not None:
+            cmd.extend(["--chat-template-file", str(chat_template_file)])
+
+        if api_key:
+            cmd.extend(["--api-key", api_key])
+
         if disk_cache_dir is not None:
             cmd.extend(
                 [
@@ -617,6 +682,10 @@ class LlamaCppAdapter:
         draft_max: int = 8,
         draft_min: int = 2,
         mmproj: Path | None = None,
+        image_min_tokens: int | None = None,
+        image_max_tokens: int | None = None,
+        chat_template_file: Path | None = None,
+        api_key: str | None = None,
         disk_cache_dir: Path | None = None,
         disk_cache_max_size: int = 4096,
     ) -> None:
@@ -645,9 +714,19 @@ class LlamaCppAdapter:
             draft_max=draft_max,
             draft_min=draft_min,
             mmproj=mmproj,
+            image_min_tokens=image_min_tokens,
+            image_max_tokens=image_max_tokens,
+            chat_template_file=chat_template_file,
+            api_key=api_key,
             disk_cache_dir=resolved_cache_dir,
             disk_cache_max_size=disk_cache_max_size,
         )
+        if host not in {"127.0.0.1", "localhost", "::1"} and not api_key:
+            logger.warning(
+                "llama_cpp_serve_unauthenticated_bind",
+                host=host,
+                hint="Pass --api-key before exposing llama-server beyond localhost.",
+            )
         logger.info(
             "llama_cpp_serve_start",
             router_mode=model_gguf is None,

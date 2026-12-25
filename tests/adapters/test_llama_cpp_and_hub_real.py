@@ -83,6 +83,7 @@ def test_build_serve_command_draft_model_and_overrides(
     model_path = tmp_path / "model.gguf"
     draft_path = tmp_path / "draft.gguf"
     mmproj_path = tmp_path / "mmproj.gguf"
+    template_path = tmp_path / "template.jinja"
 
     monkeypatch.setattr(adapter, "_find_binary", lambda name: server_bin)
 
@@ -94,6 +95,9 @@ def test_build_serve_command_draft_model_and_overrides(
         draft_max=6,
         draft_min=1,
         mmproj=mmproj_path,
+        image_min_tokens=1024,
+        image_max_tokens=4096,
+        chat_template_file=template_path,
     )
 
     assert cmd[cmd.index("-m") + 1] == str(model_path)
@@ -105,6 +109,9 @@ def test_build_serve_command_draft_model_and_overrides(
     assert cmd[cmd.index("--spec-draft-n-min") + 1] == "1"
     assert "--spec-type" not in cmd
     assert cmd[cmd.index("--mmproj") + 1] == str(mmproj_path)
+    assert cmd[cmd.index("--image-min-tokens") + 1] == "1024"
+    assert cmd[cmd.index("--image-max-tokens") + 1] == "4096"
+    assert cmd[cmd.index("--chat-template-file") + 1] == str(template_path)
 
 
 def test_serve_enables_default_disk_cache(

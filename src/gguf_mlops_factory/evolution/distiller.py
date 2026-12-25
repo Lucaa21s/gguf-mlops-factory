@@ -5,17 +5,37 @@ from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.logging import logger
 
 
-def distill_lesson_to_agents(rule_title: str, rule_body: str) -> Path:
-    agents_file = settings.GGUF_FACTORY_ROOT / "AGENTS.md"
+def distill_lesson_to_agents(
+    rule_title: str,
+    rule_body: str,
+    auto_promote: bool = False,
+) -> Path:
+    """Record a distilled lesson as a pending hypothesis unless explicitly promoted.
+
+    Unvalidated single-run regressions should not silently mutate AGENTS.md.
+    """
     timestamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
-    entry = f"\n### Regra Destilada ({timestamp}): {rule_title}\n- {rule_body.strip()}\n"
+    if auto_promote:
+        target_file = settings.GGUF_FACTORY_ROOT / "AGENTS.md"
+        header = "# AGENTS.md\n"
+        entry = f"\n### Regra Destilada ({timestamp}): {rule_title}\n- {rule_body.strip()}\n"
+        event_name = "distilled_to_agents_md"
+    else:
+        settings.evals_dir.mkdir(parents=True, exist_ok=True)
+        target_file = settings.evals_dir / "pending_rules.md"
+        header = "# Pending Operational Rules (Awaiting Validation)\n"
+        entry = (
+            f"\n### [PENDING REVIEW] ({timestamp}): {rule_title}\n"
+            f"- {rule_body.strip()}\n"
+        )
+        event_name = "distilled_to_pending_rules"
 
-    existing = agents_file.read_text(encoding="utf-8") if agents_file.exists() else "# AGENTS.md\n"
+    existing = target_file.read_text(encoding="utf-8") if target_file.exists() else header
     if rule_title not in existing:
-        agents_file.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
-        logger.info("distilled_to_agents_md", rule_title=rule_title)
+        target_file.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
+        logger.info(event_name, rule_title=rule_title, target=str(target_file))
 
-    return agents_file
+    return target_file
 
 
 def distill_skill_module(skill_slug: str, description: str, instructions: str) -> Path:

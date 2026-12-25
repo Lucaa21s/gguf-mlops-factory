@@ -54,7 +54,11 @@ class SystemTelemetryAdapter:
             os_build=str(data["build"]),
         )
 
-    def verify_headroom(self, enforce_ram_guard: bool = True) -> tuple[GpuMetrics, HostMetrics]:
+    def verify_headroom(
+        self,
+        enforce_ram_guard: bool = True,
+        enforce_vram_guard: bool = True,
+    ) -> tuple[GpuMetrics, HostMetrics]:
         gpu = self.get_gpu_info()
         host = self.get_memory_info()
         logger.info("telemetry_snapshot", gpu=gpu, host=host)
@@ -63,5 +67,10 @@ class SystemTelemetryAdapter:
             raise ResourceConstraintError(
                 f"Insufficient system RAM: {host['free_memory_gb']} GB free "
                 f"(minimum required: {settings.MIN_FREE_RAM_GB} GB)."
+            )
+        if enforce_vram_guard and gpu["free_vram_mb"] < settings.MIN_FREE_VRAM_MB:
+            raise ResourceConstraintError(
+                f"Insufficient GPU VRAM: {gpu['free_vram_mb']} MiB free "
+                f"(minimum required: {settings.MIN_FREE_VRAM_MB} MiB)."
             )
         return gpu, host
