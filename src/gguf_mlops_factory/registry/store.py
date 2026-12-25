@@ -13,7 +13,7 @@ from gguf_mlops_factory.core.contracts import (
 )
 
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 
 
 class RegistryStore:
@@ -138,6 +138,28 @@ class RegistryStore:
                     "ON benchmarks(artifact_id, depth, pp_tok_s, tg_tok_s, created_at)"
                 )
                 connection.execute("PRAGMA user_version = 2")
+            if version < 3:
+                connection.execute(
+                    "ALTER TABLE builds ADD COLUMN llama_cpp_commit TEXT NOT NULL DEFAULT 'unknown'"
+                )
+                connection.execute(
+                    "ALTER TABLE builds ADD COLUMN python_version TEXT NOT NULL DEFAULT 'unknown'"
+                )
+                connection.execute(
+                    "ALTER TABLE builds ADD COLUMN cuda_arch TEXT NOT NULL DEFAULT 'unknown'"
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS parent_artifacts (
+                        build_id TEXT NOT NULL REFERENCES builds(build_id),
+                        role TEXT NOT NULL,
+                        filename TEXT NOT NULL,
+                        sha256 TEXT,
+                        PRIMARY KEY(build_id, role, filename)
+                    )
+                    """
+                )
+                connection.execute("PRAGMA user_version = 3")
 
     def register_manifest(self, manifest: ArtifactManifest) -> None:
         with self._connect() as connection:
@@ -175,8 +197,9 @@ class RegistryStore:
                 """
                 INSERT INTO builds(
                     build_id, model_id, manifest_id, model_revision, run_fingerprint,
-                    build_parameters_hash, validation_status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    build_parameters_hash, validation_status, created_at,
+                    llama_cpp_commit, python_version, cuda_arch
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(build_id) DO NOTHING
                 """,
                 (
@@ -188,8 +211,20 @@ class RegistryStore:
                     manifest.build_parameters_hash,
                     manifest.validation_status,
                     manifest.created_at,
+                    manifest.toolchain_versions.llama_cpp_commit,
+                    manifest.toolchain_versions.python_version,
+                    manifest.toolchain_versions.cuda_arch,
                 ),
             )
+            for parent in manifest.parent_artifacts:
+                connection.execute(
+                    """
+                    INSERT INTO parent_artifacts(build_id, role, filename, sha256)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(build_id, role, filename) DO NOTHING
+                    """,
+                    (manifest.build_id, parent.role, parent.filename, parent.sha256),
+                )
             for item in manifest.files:
                 connection.execute(
                     """
