@@ -13,7 +13,7 @@ from gguf_mlops_factory.core.contracts import (
 )
 
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 
 
 class RegistryStore:
@@ -127,11 +127,17 @@ class RegistryStore:
                     CREATE INDEX idx_evaluations_quality ON evaluations(mean_kld, same_top_p_pct);
                     CREATE INDEX idx_resources_vram ON resource_profiles(estimated_vram_mb);
                     CREATE INDEX idx_benchmarks_artifact ON benchmarks(artifact_id, depth);
-                    CREATE UNIQUE INDEX idx_benchmarks_dedupe
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_benchmarks_dedupe
                         ON benchmarks(artifact_id, depth, pp_tok_s, tg_tok_s, created_at);
                     PRAGMA user_version = 1;
                     """
                 )
+            if version < 2:
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_benchmarks_dedupe "
+                    "ON benchmarks(artifact_id, depth, pp_tok_s, tg_tok_s, created_at)"
+                )
+                connection.execute("PRAGMA user_version = 2")
 
     def register_manifest(self, manifest: ArtifactManifest) -> None:
         with self._connect() as connection:
