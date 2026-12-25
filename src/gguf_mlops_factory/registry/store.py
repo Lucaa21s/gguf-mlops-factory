@@ -332,6 +332,14 @@ class RegistryStore:
         source: str = "manual",
     ) -> None:
         with self._connect() as connection:
+            model_exists = connection.execute(
+                "SELECT 1 FROM models WHERE model_id=?",
+                (model_id,),
+            ).fetchone()
+            if model_exists is None:
+                raise ValueError(
+                    f"Model '{model_id}' must be registered before adding resource profiles."
+                )
             connection.execute(
                 """
                 INSERT INTO resource_profiles(
