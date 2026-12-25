@@ -435,11 +435,12 @@ class RegistryStore:
             )
             params.extend(artifact_params)
         elif query.quant_types:
-            for quant_type in query.quant_types:
-                clauses.append(
-                    "EXISTS (SELECT 1 FROM json_each(c.available_quants_json) WHERE value = ?)"
-                )
-                params.append(quant_type)
+            placeholders = ",".join("?" for _ in query.quant_types)
+            clauses.append(
+                "EXISTS (SELECT 1 FROM json_each(c.available_quants_json) "
+                f"WHERE value IN ({placeholders}))"
+            )
+            params.extend(query.quant_types)
 
         sql = (
             "SELECT c.*, "
