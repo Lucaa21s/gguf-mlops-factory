@@ -232,6 +232,21 @@ class RegistryStore:
                     (capability.model_id, quant_type, vram_mb),
                 )
 
+    def find_unique_artifact_id(self, model_id: str, quant_type: str) -> str | None:
+        """Return an artifact only when model and quant identify exactly one record."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT a.artifact_id
+                FROM artifacts a
+                JOIN builds b ON b.build_id=a.build_id
+                WHERE b.model_id=? AND a.quant_type=?
+                LIMIT 2
+                """,
+                (model_id, quant_type),
+            ).fetchall()
+        return str(rows[0]["artifact_id"]) if len(rows) == 1 else None
+
     def find_artifact_id_by_sha256(self, sha256: str) -> str | None:
         """Resolve an artifact by its full content digest."""
         with self._connect() as connection:
