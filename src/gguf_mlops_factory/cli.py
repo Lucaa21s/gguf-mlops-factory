@@ -8,7 +8,7 @@ from rich.table import Table
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
-from gguf_mlops_factory.core.contracts import ModelCapability, RegistryQuery
+from gguf_mlops_factory.core.contracts import EvalStatus, ModelCapability, RegistryQuery
 from gguf_mlops_factory.core.exceptions import AppError
 from gguf_mlops_factory.core.logging import setup_logging
 from gguf_mlops_factory.evolution.benchmark import run_empirical_benchmark
@@ -462,6 +462,10 @@ def cmd_registry_search(
     eval_file_sha256: Annotated[str | None, typer.Option("--eval-file-sha256")] = None,
     baseline_sha256: Annotated[str | None, typer.Option("--baseline-sha256")] = None,
     eval_context_size: Annotated[int | None, typer.Option("--eval-context-size", min=1)] = None,
+    evaluation_status: Annotated[
+        EvalStatus | None,
+        typer.Option("--evaluation-status", help="Filter by pass, warn, fail, or unknown."),
+    ] = None,
     tool_calling: Annotated[bool, typer.Option("--tool-calling/--no-tool-calling")] = False,
     structured_output: Annotated[bool, typer.Option("--structured-output/--no-structured-output")] = False,
     embeddings: Annotated[bool, typer.Option("--embeddings/--no-embeddings")] = False,
@@ -480,6 +484,7 @@ def cmd_registry_search(
         eval_file_sha256=eval_file_sha256,
         baseline_sha256=baseline_sha256,
         eval_context_size=eval_context_size,
+        evaluation_status=evaluation_status,
         require_tool_calling=tool_calling,
         require_structured_output=structured_output,
         require_embeddings=embeddings,
