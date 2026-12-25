@@ -145,6 +145,7 @@ def test_quality_and_quant_filters_must_match_same_artifact(
             eval_file_sha256="f" * 64,
             baseline_sha256="a" * 64,
             eval_context_size=4096,
+            evaluation_status="pass",
         )
     )
     assert len(protocol_match) == 1
