@@ -1,6 +1,7 @@
 import subprocess
 from pathlib import Path
 
+from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import AdapterError
 from gguf_mlops_factory.core.logging import logger
 
