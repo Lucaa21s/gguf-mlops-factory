@@ -80,6 +80,7 @@ class RegistryQuery(BaseModel):
     required_modalities: tuple[Literal["text", "image", "audio", "video"], ...] = ()
     min_context: int | None = Field(default=None, gt=0)
     max_vram_mb: int | None = Field(default=None, gt=0)
+    measured_vram_only: bool = False
     quant_types: tuple[str, ...] = ()
     max_mean_kld: float | None = Field(default=None, ge=0)
     min_same_top_p_pct: float | None = Field(default=None, ge=0, le=100)
