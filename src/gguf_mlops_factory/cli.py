@@ -80,6 +80,13 @@ def cmd_build_toolchain(
             help="Comma-separated GGML_CUDA_FA_QUANTS list (default: f16,q8_0,q4_0).",
         ),
     ] = None,
+    pin_commit: Annotated[
+        str | None,
+        typer.Option(
+            "--pin-commit",
+            help="Optional llama.cpp commit SHA to checkout reproducibly.",
+        ),
+    ] = None,
 ) -> None:
     try:
         adapter = LlamaCppAdapter()
@@ -88,6 +95,7 @@ def cmd_build_toolchain(
             update=update,
             fa_all_quants=fa_all_quants,
             fa_quants=fa_quants,
+            pin_commit=pin_commit,
         )
         console.print(f"[bold green]llama.cpp CUDA build ready:[/bold green] {build_dir}")
     except AppError as exc:
@@ -108,6 +116,13 @@ def cmd_run(
         bool,
         typer.Option("--imatrix/--no-imatrix", help="Compute importance matrix before quantizing."),
     ] = True,
+    external_corpus: Annotated[
+        Path | None,
+        typer.Option(
+            "--external-corpus",
+            help="Optional real calibration dataset text file (recommended over synthetic).",
+        ),
+    ] = None,
     publish_repo: Annotated[
         str | None,
         typer.Option("--publish-repo", help="Optional HF target repo ID for release upload."),
@@ -123,6 +138,7 @@ def cmd_run(
         outtype=outtype,
         quant_types=quant,
         use_imatrix=imatrix,
+        external_corpus_path=external_corpus,
         hf_publish_repo_id=publish_repo,
         enforce_ram_guard=enforce_ram_guard,
     )
