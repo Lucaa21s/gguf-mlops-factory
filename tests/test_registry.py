@@ -268,12 +268,35 @@ def test_manifest_artifact_identity_is_immutable(store: RegistryStore) -> None:
         store.register_manifest(changed_manifest)
 
 
-def test_schema_v1_is_migrated_to_v2(tmp_path: Path) -> None:
+def test_schema_v1_migrates_to_current_version(tmp_path: Path) -> None:
     path = tmp_path / "registry.sqlite3"
-    RegistryStore(path)
     with sqlite3.connect(path) as connection:
-        connection.execute("DROP INDEX idx_benchmarks_dedupe")
-        connection.execute("PRAGMA user_version = 1")
+        connection.executescript(
+            """
+            CREATE TABLE builds (
+                build_id TEXT PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                manifest_id TEXT NOT NULL UNIQUE,
+                model_revision TEXT NOT NULL,
+                run_fingerprint TEXT NOT NULL,
+                build_parameters_hash TEXT NOT NULL,
+                validation_status TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE benchmarks (
+                benchmark_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                artifact_id TEXT NOT NULL,
+                depth INTEGER NOT NULL,
+                pp_tok_s REAL NOT NULL,
+                tg_tok_s REAL NOT NULL,
+                gpu_name TEXT,
+                driver_version TEXT,
+                llama_cpp_commit TEXT,
+                created_at TEXT NOT NULL
+            );
+            PRAGMA user_version = 1;
+            """
+        )
 
     RegistryStore(path)
     with sqlite3.connect(path) as connection:
@@ -281,9 +304,16 @@ def test_schema_v1_is_migrated_to_v2(tmp_path: Path) -> None:
         index = connection.execute(
             "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_benchmarks_dedupe'"
         ).fetchone()
-    assert version == 2
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(builds)").fetchall()
+        }
+        parent_table = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='parent_artifacts'"
+        ).fetchone()
+    assert version == 3
     assert index is not None
-
+    assert {"llama_cpp_commit", "python_version", "cuda_arch"} <= columns
+    assert parent_table is not None
 
 def test_vram_profile_respects_context_size(store: RegistryStore) -> None:
     store.upsert_capability(
