@@ -55,7 +55,7 @@ class ArtifactManifest(BaseModel):
 
 
 class ModelCapability(BaseModel):
-    """Functional capability descriptor for the future Model Capability Catalog."""
+    """Functional capability descriptor stored by the Model Capability Catalog."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -70,6 +70,8 @@ class ModelCapability(BaseModel):
     estimated_vram_mb: dict[str, int] = Field(default_factory=dict)
     eval_id: str | None = None
     validation_status: ValidationStatus = "unvalidated"
+
+
 class RegistryQuery(BaseModel):
     """Composable filters for capability, quality, context, and memory fit."""
 
