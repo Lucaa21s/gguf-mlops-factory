@@ -271,7 +271,7 @@ class ArtifactRegistryStore:
                 ModelCapability(
                     model_id=str(row["model_id"]),
                     architecture=str(row["architecture"]),
-                    modalities=modalities,  # type: ignore[arg-type]
+                    modalities=modalities,
                     max_context=int(row["max_context"]),
                     tool_calling=bool(row["tool_calling"]),
                     structured_output=bool(row["structured_output"]),
