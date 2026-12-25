@@ -135,7 +135,7 @@ def run_empirical_benchmark(
         gpu_metrics = SystemTelemetryAdapter().get_gpu_info()
         gpu_name = gpu_metrics["name"]
         driver_version = gpu_metrics["driver_version"]
-    except AdapterError:
+    except (AdapterError, IndexError, ValueError):
         logger.warning("benchmark_gpu_telemetry_unavailable")
     llama_cpp_commit = adapter.get_repo_commit()
     if artifact_id is not None:
