@@ -1,3 +1,4 @@
+import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -8,6 +9,7 @@ from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.interfaces import BenchmarkEntry
 from gguf_mlops_factory.core.logging import logger
+from gguf_mlops_factory.registry import RegistryStore
 from gguf_mlops_factory.evolution.distiller import distill_lesson_to_agents
 
 
@@ -119,5 +121,22 @@ def run_empirical_benchmark(
     _check_regression_and_distill(history=history, new_entries=new_entries)
     history.extend(new_entries)
     history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+    digest = hashlib.sha256()
+    with model_gguf.open("rb") as artifact_file:
+        for chunk in iter(lambda: artifact_file.read(65536), b""):
+            digest.update(chunk)
+    registry = RegistryStore(settings.data_dir / "registry.sqlite3")
+    artifact_id = registry.find_artifact_id_by_sha256(digest.hexdigest())
+    if artifact_id is not None:
+        for entry in new_entries:
+            registry.add_benchmark(
+                artifact_id=artifact_id,
+                depth=entry["depth"],
+                pp_tok_s=entry["pp_tok_s"],
+                tg_tok_s=entry["tg_tok_s"],
+                created_at=timestamp,
+            )
+
     logger.info("benchmark_recorded", model=model_name, entries=len(new_entries))
     return new_entries
