@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 ArtifactRole = Literal["weights", "mmproj", "imatrix"]
 ValidationStatus = Literal["unvalidated", "pass", "warn", "fail"]
+EvalStatus = Literal["pass", "warn", "fail", "unknown"]
 
 
 class ToolchainVersions(BaseModel):
@@ -87,6 +88,7 @@ class RegistryQuery(BaseModel):
     eval_file_sha256: str | None = None
     baseline_sha256: str | None = None
     eval_context_size: int | None = Field(default=None, gt=0)
+    evaluation_status: EvalStatus | None = None
     require_tool_calling: bool = False
     require_structured_output: bool = False
     require_embeddings: bool = False
@@ -104,6 +106,6 @@ class EvalReport(BaseModel):
     ppl: float | None = None
     mean_kld: float | None = None
     same_top_p_pct: float | None = None
-    status: ValidationStatus
+    status: EvalStatus
     protocol: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
