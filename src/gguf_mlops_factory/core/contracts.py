@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -62,12 +62,12 @@ class ModelCapability(BaseModel):
     model_id: str
     architecture: str
     modalities: tuple[Literal["text", "image", "audio", "video"], ...] = ("text",)
-    max_context: int
+    max_context: int = Field(gt=0)
     tool_calling: bool = False
     structured_output: bool = False
     embeddings: bool = False
     available_quants: tuple[str, ...] = ()
-    estimated_vram_mb: dict[str, int] = Field(default_factory=dict)
+    estimated_vram_mb: dict[str, Annotated[int, Field(gt=0)]] = Field(default_factory=dict)
     eval_id: str | None = None
     validation_status: ValidationStatus = "unvalidated"
 
