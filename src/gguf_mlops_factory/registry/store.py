@@ -399,12 +399,17 @@ class RegistryStore:
             clauses.append("c.validation_status = ?")
             params.append(query.validation_status)
         if query.max_vram_mb is not None:
-            clauses.append(
+            resource_filter = (
                 "EXISTS (SELECT 1 FROM resource_profiles r WHERE r.model_id=c.model_id "
                 "AND r.estimated_vram_mb <= ? "
-                "AND (r.context_size IS NULL OR r.context_size >= COALESCE(?, 1)))"
+                "AND (r.context_size IS NULL OR r.context_size >= COALESCE(?, 1))"
             )
             params.extend((query.max_vram_mb, query.min_context))
+            if query.quant_types:
+                placeholders = ",".join("?" for _ in query.quant_types)
+                resource_filter += f" AND r.quant_type IN ({placeholders})"
+                params.extend(query.quant_types)
+            clauses.append(resource_filter + ")")
         needs_eval = query.max_mean_kld is not None or query.min_same_top_p_pct is not None
         if needs_eval:
             artifact_filters = ["b.model_id=c.model_id"]
