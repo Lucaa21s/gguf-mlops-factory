@@ -433,7 +433,9 @@ class RegistryStore:
         params: list[Any] = []
         if query.required_modalities:
             for modality in query.required_modalities:
-                clauses.append("EXISTS (SELECT 1 FROM json_each(c.modalities_json) WHERE value = ?)")
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(c.modalities_json) WHERE value = ?)"
+                )
                 params.append(modality)
         if query.min_context is not None:
             clauses.append("c.max_context >= ?")
