@@ -1,6 +1,7 @@
 import json
 import shutil
 import subprocess
+from pathlib import Path
 
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import AdapterError, ResourceConstraintError
@@ -54,14 +55,22 @@ class SystemTelemetryAdapter:
             os_build=str(data["build"]),
         )
 
+    def get_disk_free_gb(self, path: Path | None = None) -> float:
+        target = path if path is not None else settings.GGUF_FACTORY_ROOT
+        probe = target if target.exists() else target.parent
+        usage = shutil.disk_usage(probe)
+        return round(usage.free / (1024**3), 2)
+
     def verify_headroom(
         self,
         enforce_ram_guard: bool = True,
         enforce_vram_guard: bool = True,
+        enforce_disk_guard: bool = True,
     ) -> tuple[GpuMetrics, HostMetrics]:
         gpu = self.get_gpu_info()
         host = self.get_memory_info()
-        logger.info("telemetry_snapshot", gpu=gpu, host=host)
+        disk_free_gb = self.get_disk_free_gb()
+        logger.info("telemetry_snapshot", gpu=gpu, host=host, disk_free_gb=disk_free_gb)
 
         if enforce_ram_guard and host["free_memory_gb"] < settings.MIN_FREE_RAM_GB:
             raise ResourceConstraintError(
@@ -72,5 +81,10 @@ class SystemTelemetryAdapter:
             raise ResourceConstraintError(
                 f"Insufficient GPU VRAM: {gpu['free_vram_mb']} MiB free "
                 f"(minimum required: {settings.MIN_FREE_VRAM_MB} MiB)."
+            )
+        if enforce_disk_guard and disk_free_gb < settings.MIN_FREE_DISK_GB:
+            raise ResourceConstraintError(
+                f"Insufficient disk space: {disk_free_gb} GB free "
+                f"(minimum required: {settings.MIN_FREE_DISK_GB} GB)."
             )
         return gpu, host
