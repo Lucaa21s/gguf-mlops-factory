@@ -27,7 +27,7 @@ Fábrica MLOps nativa em **Windows 11 + CUDA (`sm_86`)** alinhada ao **`ggml-org
    uv sync
    ```
 
-3. Valide o gate completo de qualidade (`ruff`, `mypy --strict` e `pytest` — `23 passed`):
+3. Valide o gate completo de qualidade (`ruff`, `mypy --strict` e `pytest` — `65 passed`):
    ```powershell
    uv run poe check
    ```
@@ -102,11 +102,14 @@ Opções úteis:
 
 ## Estrutura do Projeto
 
-- `src/gguf_mlops_factory/core/`: Configurações (`pydantic-settings`), exceções tipadas, protocolos (`TypedDict`/`Protocol`) e logs estruturados (`structlog`).
-- `src/gguf_mlops_factory/adapters/`: Integração real com `nvidia-smi`/CIM Windows, `cmake`/`llama.cpp` (Papéis 1 a 5) e `huggingface-hub` (`hf_transfer`).
+- `src/gguf_mlops_factory/core/`: Configurações (`pydantic-settings`), contratos (`contracts.py`), helpers seguros de filesystem/hash (`fs.py`), exceções tipadas, protocolos (`TypedDict`/`Protocol`) e logs estruturados (`structlog`).
+- `src/gguf_mlops_factory/adapters/`: Integração real com `nvidia-smi`/CIM Windows, pacote modular `llama_cpp/` (Papéis 1 a 5) e `huggingface-hub` (`hf_transfer`).
 - `src/gguf_mlops_factory/features/`: Os estágios do pipeline (`preflight`, `acquisition`, `conversion`, `calibration`, `imatrix`, `quantizer`, `quality`, `publisher`, `orchestrator`).
-- `src/gguf_mlops_factory/evolution/`: Benchmark empírico (`llama-bench`) e destilação automática de lições para `AGENTS.md` e `.github/skills/`.
-- `tests/`: Suíte de testes reais e unitários (`pytest`).
+- `src/gguf_mlops_factory/registry/`: Registry SQLite em WAL (`store.py`), catálogo de capacidades (`catalog.py`) e ingestão/migração (`ingestion.py`).
+- `src/gguf_mlops_factory/api/`: Control plane HTTP stdlib (`server.py`) com limite de payload/autenticação e gerenciador assíncrono limitado/cancelável (`jobs.py`).
+- `src/gguf_mlops_factory/evolution/`: Benchmark empírico (`llama-bench`) e destilação automática de lições para `evals/pending_rules.md`, `AGENTS.md` e `.github/skills/`.
+- `.github/workflows/ci.yml`: Gate de CI (`ruff check .`, `mypy src tests` e `pytest -m "not hardware"`).
+- `tests/`: Suíte de testes reais, unitários, segurança e confiabilidade (`pytest` — `65 passed`).
 
 
 ## Registry SQLite e Model Capability Catalog

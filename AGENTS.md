@@ -29,19 +29,22 @@
 
 ```text
 gguf-mlops-factory/
+├── .github/workflows/ci.yml           # CI: ruff check, mypy --strict, pytest -m "not hardware"
 ├── evals/
 │   ├── benchmarks.json                # Histórico empírico real (pp/tg tok/s) do llama-bench
 │   └── quality.json                   # Histórico empírico real (PPL, Mean KLD, Same Top-P %)
 ├── src/
 │   └── gguf_mlops_factory/
-│       ├── core/                      # config.py, exceptions.py, interfaces.py, logging.py
-│       ├── adapters/                  # telemetry.py, llama_cpp.py (Papéis 1-5), hf_hub.py
+│       ├── core/                      # config.py, contracts.py, exceptions.py, fs.py, interfaces.py, logging.py
+│       ├── adapters/                  # telemetry.py, llama_cpp/ (Papéis 1-5), hf_hub.py
 │       ├── features/                  # preflight, acquisition, conversion, calibration,
 │       │                              # imatrix, quantizer, quality, publisher, orchestrator
+│       ├── registry/                  # store.py (SQLite WAL v3), catalog.py, ingestion.py
+│       ├── api/                       # server.py (HTTP control plane), jobs.py (ThreadPoolExecutor limitado)
 │       ├── evolution/                 # benchmark.py, distiller.py
-│       ├── cli.py                     # Typer + Rich (preflight, build-toolchain, run, bench, serve, eval-quality)
+│       ├── cli.py                     # Typer + Rich (preflight, build-toolchain, run, bench, serve, serve-api, eval-quality, registry)
 │       └── main.py
-├── tests/                             # 23/23 passing (ruff + mypy --strict + pytest)
+├── tests/                             # 65/65 passing (ruff + mypy --strict + pytest)
 ├── AGENTS.md
 ├── pyproject.toml
 └── README.md
