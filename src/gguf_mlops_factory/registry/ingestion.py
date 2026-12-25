@@ -49,7 +49,7 @@ def migrate_legacy_history(evals_dir: Path, store: RegistryStore) -> dict[str, i
                     imported["skipped"] += 1
                     continue
                 eval_id = hashlib.sha256(
-                    f"{artifact_id}:{fingerprint}".encode("utf-8")
+                    f"{artifact_id}:{fingerprint}".encode()
                 ).hexdigest()
                 store.add_evaluation(
                     eval_id=eval_id,

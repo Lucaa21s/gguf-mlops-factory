@@ -2,16 +2,16 @@
 
 import json
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from gguf_mlops_factory.core.contracts import (
     ArtifactManifest,
     ModelCapability,
     RegistryQuery,
 )
-
 
 _SCHEMA_VERSION = 3
 
@@ -624,4 +624,4 @@ class RegistryStore:
                     matching_artifacts.append(artifact)
                 item["matching_artifacts"] = matching_artifacts
                 results.append(item)
-        return resultss
+        return results
