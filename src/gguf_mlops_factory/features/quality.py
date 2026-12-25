@@ -208,6 +208,7 @@ def evaluate_quant_quality(
                 "eval_file_sha256": _full_sha256(eval_file),
                 "context_size": ctx_size,
                 "chunks": chunks,
+                "llama_cpp_commit": adapter.get_repo_commit(),
             },
         )
 
