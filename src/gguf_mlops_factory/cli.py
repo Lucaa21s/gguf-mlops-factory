@@ -418,6 +418,35 @@ def cmd_registry_add_capability(
         raise typer.Exit(code=2) from exc
 
 
+@registry_app.command("add-resource-profile")
+def cmd_registry_add_resource_profile(
+    model_id: Annotated[str, typer.Option("--model-id", help="Registered model identifier.")],
+    quant: Annotated[str, typer.Option("--quant", help="GGUF quantization type.")],
+    vram_mb: Annotated[int, typer.Option("--vram-mb", min=1)],
+    context_size: Annotated[int | None, typer.Option("--context-size", min=1)] = None,
+    gpu_name: Annotated[str | None, typer.Option("--gpu-name")] = None,
+    measured: Annotated[
+        bool,
+        typer.Option("--measured/--estimated", help="Mark the profile as empirically measured."),
+    ] = False,
+    source: Annotated[str, typer.Option("--source", help="Profile provenance label.")] = "manual",
+) -> None:
+    try:
+        _registry_store().add_resource_profile(
+            model_id=model_id,
+            quant_type=quant,
+            estimated_vram_mb=vram_mb,
+            context_size=context_size,
+            gpu_name=gpu_name,
+            measured=measured,
+            source=source,
+        )
+        console.print(f"[bold green]Resource profile registered:[/bold green] {model_id} / {quant}")
+    except (ValueError, TypeError) as exc:
+        console.print(f"[bold red]Invalid resource profile:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+
 @registry_app.command("search")
 def cmd_registry_search(
     modality: Annotated[list[str] | None, typer.Option("--modality", help="Required modality; repeatable.")] = None,
