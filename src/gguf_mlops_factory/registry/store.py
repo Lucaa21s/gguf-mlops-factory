@@ -405,28 +405,34 @@ class RegistryStore:
                 "AND (r.context_size IS NULL OR r.context_size >= COALESCE(?, 1)))"
             )
             params.extend((query.max_vram_mb, query.min_context))
-        if query.quant_types:
-            placeholders = ",".join("?" for _ in query.quant_types)
+        needs_eval = query.max_mean_kld is not None or query.min_same_top_p_pct is not None
+        if needs_eval:
+            artifact_filters = ["b.model_id=c.model_id"]
+            artifact_params: list[Any] = []
+            artifact_from = "artifacts a JOIN builds b ON b.build_id=a.build_id"
+            if query.quant_types:
+                placeholders = ",".join("?" for _ in query.quant_types)
+                artifact_filters.append(f"a.quant_type IN ({placeholders})")
+                artifact_params.extend(query.quant_types)
+            artifact_from += " JOIN evaluations e ON e.artifact_id=a.artifact_id"
+            if query.max_mean_kld is not None:
+                artifact_filters.append("e.mean_kld <= ?")
+                artifact_params.append(query.max_mean_kld)
+            if query.min_same_top_p_pct is not None:
+                artifact_filters.append("e.same_top_p_pct >= ?")
+                artifact_params.append(query.min_same_top_p_pct)
             clauses.append(
-                "EXISTS (SELECT 1 FROM artifacts a WHERE a.build_id IN "
-                "(SELECT b.build_id FROM builds b WHERE b.model_id=c.model_id) "
-                f"AND a.quant_type IN ({placeholders}))"
+                f"EXISTS (SELECT 1 FROM {artifact_from} WHERE "
+                + " AND ".join(artifact_filters)
+                + ")"
             )
-            params.extend(query.quant_types)
-        if query.max_mean_kld is not None:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM artifacts a JOIN evaluations e "
-                "ON e.artifact_id=a.artifact_id JOIN builds b ON b.build_id=a.build_id "
-                "WHERE b.model_id=c.model_id AND e.mean_kld <= ?)"
-            )
-            params.append(query.max_mean_kld)
-        if query.min_same_top_p_pct is not None:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM artifacts a JOIN evaluations e "
-                "ON e.artifact_id=a.artifact_id JOIN builds b ON b.build_id=a.build_id "
-                "WHERE b.model_id=c.model_id AND e.same_top_p_pct >= ?)"
-            )
-            params.append(query.min_same_top_p_pct)
+            params.extend(artifact_params)
+        elif query.quant_types:
+            for quant_type in query.quant_types:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(c.available_quants_json) WHERE value = ?)"
+                )
+                params.append(quant_type)
 
         sql = (
             "SELECT c.*, "
