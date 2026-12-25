@@ -218,6 +218,10 @@ class RegistryStore:
                     capability.validation_status,
                 ),
             )
+            connection.execute(
+                "DELETE FROM resource_profiles WHERE model_id=? AND source='capability-estimate'",
+                (capability.model_id,),
+            )
             for quant_type, vram_mb in capability.estimated_vram_mb.items():
                 connection.execute(
                     """
@@ -332,12 +336,22 @@ class RegistryStore:
         if query.min_context is not None:
             clauses.append("c.max_context >= ?")
             params.append(query.min_context)
+        if query.require_tool_calling:
+            clauses.append("c.tool_calling = 1")
+        if query.require_structured_output:
+            clauses.append("c.structured_output = 1")
+        if query.require_embeddings:
+            clauses.append("c.embeddings = 1")
+        if query.validation_status is not None:
+            clauses.append("c.validation_status = ?")
+            params.append(query.validation_status)
         if query.max_vram_mb is not None:
             clauses.append(
                 "EXISTS (SELECT 1 FROM resource_profiles r WHERE r.model_id=c.model_id "
-                "AND r.estimated_vram_mb <= ?)"
+                "AND r.estimated_vram_mb <= ? "
+                "AND (r.context_size IS NULL OR r.context_size >= COALESCE(?, 1)))"
             )
-            params.append(query.max_vram_mb)
+            params.extend((query.max_vram_mb, query.min_context))
         if query.quant_types:
             placeholders = ",".join("?" for _ in query.quant_types)
             clauses.append(
