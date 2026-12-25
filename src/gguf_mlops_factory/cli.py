@@ -459,6 +459,9 @@ def cmd_registry_search(
     quant: Annotated[list[str] | None, typer.Option("--quant", help="Required quantization; repeatable.")] = None,
     max_mean_kld: Annotated[float | None, typer.Option("--max-mean-kld", min=0)] = None,
     min_top_p: Annotated[float | None, typer.Option("--min-top-p", min=0, max=100)] = None,
+    eval_file_sha256: Annotated[str | None, typer.Option("--eval-file-sha256")] = None,
+    baseline_sha256: Annotated[str | None, typer.Option("--baseline-sha256")] = None,
+    eval_context_size: Annotated[int | None, typer.Option("--eval-context-size", min=1)] = None,
     tool_calling: Annotated[bool, typer.Option("--tool-calling/--no-tool-calling")] = False,
     structured_output: Annotated[bool, typer.Option("--structured-output/--no-structured-output")] = False,
     embeddings: Annotated[bool, typer.Option("--embeddings/--no-embeddings")] = False,
@@ -474,6 +477,9 @@ def cmd_registry_search(
         quant_types=tuple(quant or ()),
         max_mean_kld=max_mean_kld,
         min_same_top_p_pct=min_top_p,
+        eval_file_sha256=eval_file_sha256,
+        baseline_sha256=baseline_sha256,
+        eval_context_size=eval_context_size,
         require_tool_calling=tool_calling,
         require_structured_output=structured_output,
         require_embeddings=embeddings,
@@ -488,6 +494,7 @@ def cmd_registry_search(
         "available_quants",
         "min_estimated_vram_mb",
         "min_measured_vram_mb",
+        "matching_artifacts",
         "validation_status",
     ):
         table.add_column(column)
@@ -500,6 +507,7 @@ def cmd_registry_search(
             json.dumps(item["available_quants"]),
             str(item["min_estimated_vram_mb"] or "unknown"),
             str(item["min_measured_vram_mb"] or "unknown"),
+            json.dumps(item["matching_artifacts"]),
             str(item["validation_status"]),
         )
     console.print(table)
