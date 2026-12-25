@@ -138,6 +138,32 @@ def test_quality_and_quant_filters_must_match_same_artifact(
     )
     assert no_match == []
 
+    other_manifest = _manifest().model_copy(
+        update={
+            "manifest_id": "manifest-other",
+            "build_id": "build-other",
+            "files": (
+                ArtifactFileRecord(
+                    artifact_id="org/model:artifact-other",
+                    filename="model-Q5_K_M.gguf",
+                    role="weights",
+                    quant_type="Q5_K_M",
+                    sha256="f" * 64,
+                    size_bytes=2048,
+                ),
+            ),
+        }
+    )
+    store.register_manifest(other_manifest)
+    mismatched_artifact = store.query_capabilities(
+        RegistryQuery(
+            quant_types=("Q5_K_M",),
+            max_mean_kld=0.05,
+            min_same_top_p_pct=95.0,
+        )
+    )
+    assert mismatched_artifact == []
+
 
 def test_capability_upsert_replaces_estimated_profiles(store: RegistryStore) -> None:
     capability = ModelCapability(
