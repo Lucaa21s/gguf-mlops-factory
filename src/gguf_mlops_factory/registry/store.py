@@ -491,13 +491,49 @@ class RegistryStore:
         )
         with self._connect() as connection:
             rows = connection.execute(sql, params).fetchall()
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            item = dict(row)
-            item["modalities"] = json.loads(item.pop("modalities_json"))
-            item["available_quants"] = json.loads(item.pop("available_quants_json"))
-            item["tool_calling"] = bool(item["tool_calling"])
-            item["structured_output"] = bool(item["structured_output"])
-            item["embeddings"] = bool(item["embeddings"])
-            results.append(item)
-        return results
+            results: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                item["modalities"] = json.loads(item.pop("modalities_json"))
+                item["available_quants"] = json.loads(item.pop("available_quants_json"))
+                item["tool_calling"] = bool(item["tool_calling"])
+                item["structured_output"] = bool(item["structured_output"])
+                item["embeddings"] = bool(item["embeddings"])
+
+                artifact_rows = connection.execute(
+                    """
+                    SELECT a.artifact_id, a.filename, a.role, a.quant_type, a.sha256,
+                           a.size_bytes, e.eval_id, e.ppl, e.mean_kld,
+                           e.same_top_p_pct, e.status AS eval_status,
+                           e.protocol_json, e.created_at AS eval_created_at
+                    FROM artifacts a
+                    JOIN builds b ON b.build_id=a.build_id
+                    LEFT JOIN evaluations e ON e.artifact_id=a.artifact_id
+                    WHERE b.model_id=?
+                    ORDER BY a.filename, e.created_at DESC
+                    """,
+                    (item["model_id"],),
+                ).fetchall()
+                matching_artifacts: list[dict[str, Any]] = []
+                for artifact_row in artifact_rows:
+                    artifact = dict(artifact_row)
+                    if query.quant_types and artifact["quant_type"] not in query.quant_types:
+                        continue
+                    if query.max_mean_kld is not None and (
+                        artifact["mean_kld"] is None
+                        or artifact["mean_kld"] > query.max_mean_kld
+                    ):
+                        continue
+                    if query.min_same_top_p_pct is not None and (
+                        artifact["same_top_p_pct"] is None
+                        or artifact["same_top_p_pct"] < query.min_same_top_p_pct
+                    ):
+                        continue
+                    protocol_json = artifact.pop("protocol_json")
+                    artifact["protocol"] = (
+                        json.loads(protocol_json) if protocol_json is not None else None
+                    )
+                    matching_artifacts.append(artifact)
+                item["matching_artifacts"] = matching_artifacts
+                results.append(item)
+        return resultss
