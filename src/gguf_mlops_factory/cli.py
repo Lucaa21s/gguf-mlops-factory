@@ -7,6 +7,7 @@ from rich.console import Console
 from rich.table import Table
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
+from gguf_mlops_factory.api import JobManager, create_control_plane_server
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.contracts import EvalStatus, ModelCapability, RegistryQuery
 from gguf_mlops_factory.core.exceptions import AppError
@@ -303,6 +304,52 @@ def cmd_serve(
     except AppError as exc:
         console.print(f"[bold red]Serve Failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
+
+
+@app.command("serve-api")
+def cmd_serve_api(
+    host: Annotated[
+        str | None,
+        typer.Option("--host", help="Bind host for the HTTP control plane."),
+    ] = None,
+    port: Annotated[
+        int | None,
+        typer.Option("--port", help="Bind port for the HTTP control plane."),
+    ] = None,
+    api_key: Annotated[
+        str | None,
+        typer.Option("--api-key", help="Optional API key for control plane endpoints."),
+    ] = None,
+) -> None:
+    resolved_host = host if host is not None else settings.API_HOST
+    resolved_port = port if port is not None else settings.API_PORT
+    resolved_key = api_key if api_key is not None else settings.API_KEY
+    catalog = ModelCapabilityCatalog(_registry_store())
+    job_manager = JobManager()
+    try:
+        server = create_control_plane_server(
+            catalog=catalog,
+            job_manager=job_manager,
+            host=resolved_host,
+            port=resolved_port,
+            api_key=resolved_key,
+        )
+    except (OSError, ValueError) as exc:
+        console.print(f"[bold red]Control Plane Failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[bold green]Control plane listening on[/bold green] "
+        f"http://{resolved_host}:{server.server_port}"
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Control plane stopped.[/yellow]")
+    finally:
+        server.server_close()
+
+
 @app.command("eval-quality")
 def cmd_eval_quality(
     base_model: Annotated[
@@ -353,6 +400,7 @@ def cmd_eval_quality(
     except AppError as exc:
         console.print(f"[bold red]Quality Eval Failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
+
 
 registry_app = typer.Typer(
     name="registry",
@@ -532,7 +580,6 @@ def cmd_registry_search(
         )
     console.print(table)
     console.print(f"{len(results)} model(s) matched.")
-
 
 
 @registry_app.command("migrate-history")

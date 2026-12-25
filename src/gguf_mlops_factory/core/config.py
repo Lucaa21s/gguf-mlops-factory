@@ -20,6 +20,12 @@ class Settings(BaseSettings):
     CPU_THREADS: int = 14
     MIN_FREE_RAM_GB: float = 8.0
     MIN_FREE_VRAM_MB: int = 4096
+    MIN_FREE_DISK_GB: float = 20.0
+    LLAMA_CPP_COMMIT: str | None = None
+    LLAMA_API_KEY: str | None = None
+    API_HOST: str = "127.0.0.1"
+    API_PORT: int = 8088
+    API_KEY: str | None = None
 
     @field_validator("GGUF_FACTORY_ROOT", mode="before")
     @classmethod

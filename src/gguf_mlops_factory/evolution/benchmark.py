@@ -2,6 +2,7 @@ import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
@@ -30,6 +31,7 @@ def _check_regression_and_distill(
     history: list[BenchmarkEntry],
     new_entries: list[BenchmarkEntry],
     threshold_pct: float = 5.0,
+    window: int = 5,
 ) -> None:
     for entry in new_entries:
         prior = [
@@ -42,30 +44,35 @@ def _check_regression_and_distill(
         if not prior:
             continue
 
-        best_pp = max((float(h.get("pp_tok_s", 0.0)) for h in prior), default=0.0)
-        best_tg = max((float(h.get("tg_tok_s", 0.0)) for h in prior), default=0.0)
+        recent = prior[-window:] if window > 0 else prior
+        pp_samples = [float(h.get("pp_tok_s", 0.0)) for h in recent]
+        tg_samples = [float(h.get("tg_tok_s", 0.0)) for h in recent]
+        pp_valid = [v for v in pp_samples if v > 0]
+        tg_valid = [v for v in tg_samples if v > 0]
+        baseline_pp = round(median(pp_valid), 2) if pp_valid else 0.0
+        baseline_tg = round(median(tg_valid), 2) if tg_valid else 0.0
 
-        if best_pp > 0 and entry["pp_tok_s"] > 0:
-            drop_pp = ((best_pp - entry["pp_tok_s"]) / best_pp) * 100.0
+        if baseline_pp > 0 and entry["pp_tok_s"] > 0:
+            drop_pp = ((baseline_pp - entry["pp_tok_s"]) / baseline_pp) * 100.0
             if drop_pp > threshold_pct:
                 title_pp = (
                     f"Regressão pp ({entry['model_name']} {entry['quant_type']} d={entry['depth']})"
                 )
                 body_pp = (
                     f"Prompt processing caiu {drop_pp:.1f}% ({entry['pp_tok_s']} vs "
-                    f"baseline {best_pp} tok/s). Auditar flags CUDA sm_86 e VRAM livre."
+                    f"baseline mediana {baseline_pp} tok/s). Auditar flags CUDA sm_86 e VRAM livre."
                 )
                 distill_lesson_to_agents(rule_title=title_pp, rule_body=body_pp)
 
-        if best_tg > 0 and entry["tg_tok_s"] > 0:
-            drop_tg = ((best_tg - entry["tg_tok_s"]) / best_tg) * 100.0
+        if baseline_tg > 0 and entry["tg_tok_s"] > 0:
+            drop_tg = ((baseline_tg - entry["tg_tok_s"]) / baseline_tg) * 100.0
             if drop_tg > threshold_pct:
                 title_tg = (
                     f"Regressão tg ({entry['model_name']} {entry['quant_type']} d={entry['depth']})"
                 )
                 body_tg = (
                     f"Token generation caiu {drop_tg:.1f}% ({entry['tg_tok_s']} vs "
-                    f"baseline {best_tg} tok/s). Auditar offload -ngl 99 na RTX 3060."
+                    f"baseline mediana {baseline_tg} tok/s). Auditar offload -ngl 99 na RTX 3060."
                 )
                 distill_lesson_to_agents(rule_title=title_tg, rule_body=body_tg)
 
