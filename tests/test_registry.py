@@ -39,7 +39,7 @@ def _manifest() -> ArtifactManifest:
         ),
         files=(
             ArtifactFileRecord(
-                artifact_id="build-abc:org/model:artifact-abc",
+                artifact_id="org/model:artifact-abc",
                 filename="model-Q4_K_M.gguf",
                 role="weights",
                 quant_type="Q4_K_M",
