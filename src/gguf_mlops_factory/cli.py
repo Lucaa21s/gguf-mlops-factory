@@ -16,7 +16,7 @@ from gguf_mlops_factory.features.orchestrator import PipelineConfig, PipelineOrc
 from gguf_mlops_factory.features.preflight import run_preflight
 from gguf_mlops_factory.features.quality import evaluate_quant_quality
 from gguf_mlops_factory.registry import ModelCapabilityCatalog, RegistryStore
-from gguf_mlops_factory.registry.ingestion import ingest_manifest
+from gguf_mlops_factory.registry.ingestion import ingest_manifest, migrate_legacy_history
 
 app = typer.Typer(
     name="gguf-mlops-factory",
@@ -454,3 +454,23 @@ def cmd_registry_search(
         )
     console.print(table)
     console.print(f"{len(results)} model(s) matched.")
+
+
+
+@registry_app.command("migrate-history")
+def cmd_registry_migrate_history(
+    evals_dir: Annotated[
+        Path,
+        typer.Option("--evals-dir", help="Directory containing legacy quality.json and benchmarks.json."),
+    ] = settings.evals_dir,
+) -> None:
+    try:
+        result = migrate_legacy_history(evals_dir, _registry_store())
+        console.print(
+            "[bold green]Legacy history migration complete:[/bold green] "
+            f"quality={result['quality']}, benchmarks={result['benchmarks']}, "
+            f"skipped={result['skipped']}"
+        )
+    except (OSError, ValueError) as exc:
+        console.print(f"[bold red]History migration failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
