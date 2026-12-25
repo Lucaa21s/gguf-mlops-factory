@@ -6,10 +6,11 @@ from typing import Any
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
-from gguf_mlops_factory.core.exceptions import PipelineError
+from gguf_mlops_factory.core.exceptions import AdapterError, PipelineError
 from gguf_mlops_factory.core.interfaces import BenchmarkEntry
 from gguf_mlops_factory.core.logging import logger
 from gguf_mlops_factory.registry import RegistryStore
+from gguf_mlops_factory.adapters.telemetry import SystemTelemetryAdapter
 from gguf_mlops_factory.evolution.distiller import distill_lesson_to_agents
 
 
@@ -128,6 +129,15 @@ def run_empirical_benchmark(
             digest.update(chunk)
     registry = RegistryStore(settings.data_dir / "registry.sqlite3")
     artifact_id = registry.find_artifact_id_by_sha256(digest.hexdigest())
+    gpu_name: str | None = None
+    driver_version: str | None = None
+    try:
+        gpu_metrics = SystemTelemetryAdapter().get_gpu_info()
+        gpu_name = gpu_metrics["name"]
+        driver_version = gpu_metrics["driver_version"]
+    except AdapterError:
+        logger.warning("benchmark_gpu_telemetry_unavailable")
+    llama_cpp_commit = adapter.get_repo_commit()
     if artifact_id is not None:
         for entry in new_entries:
             registry.add_benchmark(
@@ -135,6 +145,9 @@ def run_empirical_benchmark(
                 depth=entry["depth"],
                 pp_tok_s=entry["pp_tok_s"],
                 tg_tok_s=entry["tg_tok_s"],
+                gpu_name=gpu_name,
+                driver_version=driver_version,
+                llama_cpp_commit=llama_cpp_commit,
                 created_at=timestamp,
             )
 
