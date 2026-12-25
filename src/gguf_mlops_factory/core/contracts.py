@@ -84,6 +84,9 @@ class RegistryQuery(BaseModel):
     quant_types: tuple[str, ...] = ()
     max_mean_kld: float | None = Field(default=None, ge=0)
     min_same_top_p_pct: float | None = Field(default=None, ge=0, le=100)
+    eval_file_sha256: str | None = None
+    baseline_sha256: str | None = None
+    eval_context_size: int | None = Field(default=None, gt=0)
     require_tool_calling: bool = False
     require_structured_output: bool = False
     require_embeddings: bool = False
