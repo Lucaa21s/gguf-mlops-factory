@@ -232,6 +232,15 @@ class RegistryStore:
                     (capability.model_id, quant_type, vram_mb),
                 )
 
+    def find_artifact_id_by_sha256(self, sha256: str) -> str | None:
+        """Resolve an artifact by its full content digest."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT artifact_id FROM artifacts WHERE sha256=? ORDER BY artifact_id LIMIT 1",
+                (sha256,),
+            ).fetchone()
+        return str(row["artifact_id"]) if row is not None else None
+
     def add_resource_profile(
         self,
         model_id: str,
