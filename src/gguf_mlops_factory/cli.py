@@ -464,7 +464,10 @@ def cmd_registry_search(
     embeddings: Annotated[bool, typer.Option("--embeddings/--no-embeddings")] = False,
 ) -> None:
     query = RegistryQuery(
-        required_modalities=tuple(modality or ()),
+        required_modalities=cast(
+            tuple[Literal["text", "image", "audio", "video"], ...],
+            tuple(modality or ()),
+        ),
         min_context=min_context,
         max_vram_mb=max_vram_mb,
         measured_vram_only=measured_vram_only,
