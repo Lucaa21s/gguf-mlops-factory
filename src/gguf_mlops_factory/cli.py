@@ -480,7 +480,9 @@ def cmd_registry_search(
         typer.Option("--evaluation-status", help="Filter by pass, warn, fail, or unknown."),
     ] = None,
     tool_calling: Annotated[bool, typer.Option("--tool-calling/--no-tool-calling")] = False,
-    structured_output: Annotated[bool, typer.Option("--structured-output/--no-structured-output")] = False,
+    structured_output: Annotated[
+        bool, typer.Option("--structured-output/--no-structured-output")
+    ] = False,
     embeddings: Annotated[bool, typer.Option("--embeddings/--no-embeddings")] = False,
 ) -> None:
     query = RegistryQuery(
