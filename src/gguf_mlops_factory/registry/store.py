@@ -331,6 +331,10 @@ class RegistryStore:
         measured: bool = False,
         source: str = "manual",
     ) -> None:
+        if estimated_vram_mb <= 0:
+            raise ValueError("estimated_vram_mb must be greater than zero.")
+        if context_size is not None and context_size <= 0:
+            raise ValueError("context_size must be greater than zero when provided.")
         with self._connect() as connection:
             model_exists = connection.execute(
                 "SELECT 1 FROM models WHERE model_id=?",
