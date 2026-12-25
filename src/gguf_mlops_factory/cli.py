@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal, cast
 
 import typer
 from rich.console import Console
@@ -401,7 +401,10 @@ def cmd_registry_add_capability(
             model_id=model_id,
             architecture=architecture,
             max_context=max_context,
-            modalities=tuple(filter(None, (item.strip() for item in modalities.split(",")))),
+            modalities=cast(
+                tuple[Literal["text", "image", "audio", "video"], ...],
+                tuple(filter(None, (item.strip() for item in modalities.split(",")))),
+            ),
             available_quants=tuple(filter(None, (item.strip() for item in quants.split(",")))),
             estimated_vram_mb=vram_map,
             tool_calling=tool_calling,
@@ -446,9 +449,9 @@ def cmd_registry_search(
         table.add_row(
             str(item["model_id"]),
             str(item["architecture"]),
-            ", ".join(item["modalities"]),
+            json.dumps(item["modalities"]),
             str(item["max_context"]),
-            ", ".join(item["available_quants"]),
+            json.dumps(item["available_quants"]),
             str(item["min_estimated_vram_mb"] or "unknown"),
             str(item["validation_status"]),
         )
