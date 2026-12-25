@@ -133,6 +133,8 @@ def test_quality_and_quant_filters_must_match_same_artifact(
         )
     )
     assert len(result) == 1
+    assert result[0]["matching_artifacts"][0]["mean_kld"] == 0.03
+    assert result[0]["matching_artifacts"][0]["quant_type"] == "Q4_K_M"
 
     no_match = store.query_capabilities(
         RegistryQuery(quant_types=("Q4_K_M",), max_mean_kld=0.01)
