@@ -461,7 +461,15 @@ class RegistryStore:
             if query.measured_vram_only:
                 resource_filter += " AND r.measured = 1"
             clauses.append(resource_filter + ")")
-        needs_eval = query.max_mean_kld is not None or query.min_same_top_p_pct is not None
+        needs_eval = any(
+            (
+                query.max_mean_kld is not None,
+                query.min_same_top_p_pct is not None,
+                query.eval_file_sha256 is not None,
+                query.baseline_sha256 is not None,
+                query.eval_context_size is not None,
+            )
+        )
         if needs_eval:
             artifact_filters = ["b.model_id=c.model_id"]
             artifact_params: list[Any] = []
@@ -477,6 +485,15 @@ class RegistryStore:
             if query.min_same_top_p_pct is not None:
                 artifact_filters.append("e.same_top_p_pct >= ?")
                 artifact_params.append(query.min_same_top_p_pct)
+            if query.eval_file_sha256 is not None:
+                artifact_filters.append("json_extract(e.protocol_json, '$.eval_file_sha256') = ?")
+                artifact_params.append(query.eval_file_sha256)
+            if query.baseline_sha256 is not None:
+                artifact_filters.append("json_extract(e.protocol_json, '$.base_gguf_sha256') = ?")
+                artifact_params.append(query.baseline_sha256)
+            if query.eval_context_size is not None:
+                artifact_filters.append("json_extract(e.protocol_json, '$.context_size') = ?")
+                artifact_params.append(query.eval_context_size)
             clauses.append(
                 f"EXISTS (SELECT 1 FROM {artifact_from} WHERE "
                 + " AND ".join(artifact_filters)
@@ -577,9 +594,23 @@ class RegistryStore:
                     ):
                         continue
                     protocol_json = artifact.pop("protocol_json")
-                    artifact["protocol"] = (
-                        json.loads(protocol_json) if protocol_json is not None else None
-                    )
+                    protocol = json.loads(protocol_json) if protocol_json is not None else None
+                    if query.eval_file_sha256 is not None and (
+                        protocol is None
+                        or protocol.get("eval_file_sha256") != query.eval_file_sha256
+                    ):
+                        continue
+                    if query.baseline_sha256 is not None and (
+                        protocol is None
+                        or protocol.get("base_gguf_sha256") != query.baseline_sha256
+                    ):
+                        continue
+                    if query.eval_context_size is not None and (
+                        protocol is None
+                        or protocol.get("context_size") != query.eval_context_size
+                    ):
+                        continue
+                    artifact["protocol"] = protocol
                     matching_artifacts.append(artifact)
                 item["matching_artifacts"] = matching_artifacts
                 results.append(item)
