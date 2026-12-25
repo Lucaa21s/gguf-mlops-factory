@@ -300,3 +300,38 @@ def test_vram_profile_respects_context_size(store: RegistryStore) -> None:
     catalog = ModelCapabilityCatalog(store)
     assert catalog.search(RegistryQuery(min_context=8192, max_vram_mb=8000)) == []
     assert len(catalog.search(RegistryQuery(min_context=4096, max_vram_mb=8000))) == 1
+
+
+
+def test_catalog_separates_estimated_and_measured_vram(store: RegistryStore) -> None:
+    store.upsert_capability(
+        ModelCapability(
+            model_id="org/resource-model",
+            architecture="llama",
+            max_context=8192,
+            estimated_vram_mb={"Q4_K_M": 7000},
+        )
+    )
+    store.add_resource_profile(
+        model_id="org/resource-model",
+        quant_type="Q4_K_M",
+        estimated_vram_mb=8500,
+        measured=True,
+        gpu_name="Test GPU",
+        source="benchmark",
+    )
+    catalog = ModelCapabilityCatalog(store)
+
+    estimated_match = catalog.search(RegistryQuery(max_vram_mb=8000))
+    assert len(estimated_match) == 1
+    assert estimated_match[0]["min_estimated_vram_mb"] == 7000
+    assert estimated_match[0]["min_measured_vram_mb"] == 8500
+
+    measured_only = catalog.search(
+        RegistryQuery(max_vram_mb=8000, measured_vram_only=True)
+    )
+    assert measured_only == []
+    measured_match = catalog.search(
+        RegistryQuery(max_vram_mb=9000, measured_vram_only=True)
+    )
+    assert len(measured_match) == 1
