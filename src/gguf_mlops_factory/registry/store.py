@@ -491,18 +491,30 @@ class RegistryStore:
             )
             params.extend(query.quant_types)
 
+        profile_filter = "r.model_id=c.model_id"
+        profile_params: list[Any] = []
+        if query.quant_types:
+            placeholders = ",".join("?" for _ in query.quant_types)
+            profile_filter += f" AND r.quant_type IN ({placeholders})"
+            profile_params.extend(query.quant_types)
+        if query.min_context is not None:
+            profile_filter += " AND (r.context_size IS NULL OR r.context_size >= ?)"
+            profile_params.append(query.min_context)
         sql = (
             "SELECT c.*, "
-            "(SELECT MIN(r.estimated_vram_mb) FROM resource_profiles r "
-            "WHERE r.model_id=c.model_id AND r.measured=0) AS min_estimated_vram_mb, "
-            "(SELECT MIN(r.estimated_vram_mb) FROM resource_profiles r "
-            "WHERE r.model_id=c.model_id AND r.measured=1) AS min_measured_vram_mb "
+            f"(SELECT MIN(r.estimated_vram_mb) FROM resource_profiles r WHERE {profile_filter} "
+            "AND r.measured=0) AS min_estimated_vram_mb, "
+            f"(SELECT MIN(r.estimated_vram_mb) FROM resource_profiles r WHERE {profile_filter} "
+            "AND r.measured=1) AS min_measured_vram_mb "
             "FROM capabilities c WHERE "
             + " AND ".join(clauses)
             + " ORDER BY c.model_id"
         )
         with self._connect() as connection:
-            rows = connection.execute(sql, params).fetchall()
+            rows = connection.execute(
+                sql,
+                profile_params + profile_params + params,
+            ).fetchall()
             results: list[dict[str, Any]] = []
             for row in rows:
                 item = dict(row)
@@ -531,6 +543,29 @@ class RegistryStore:
                     artifact = dict(artifact_row)
                     if query.quant_types and artifact["quant_type"] not in query.quant_types:
                         continue
+                    if query.max_vram_mb is not None:
+                        resource_clauses = [
+                            "model_id=?",
+                            "quant_type=?",
+                            "estimated_vram_mb<=?",
+                            "(context_size IS NULL OR context_size >= COALESCE(?, 1))",
+                        ]
+                        resource_params: list[Any] = [
+                            item["model_id"],
+                            artifact["quant_type"],
+                            query.max_vram_mb,
+                            query.min_context,
+                        ]
+                        if query.measured_vram_only:
+                            resource_clauses.append("measured=1")
+                        profile = connection.execute(
+                            "SELECT 1 FROM resource_profiles WHERE "
+                            + " AND ".join(resource_clauses)
+                            + " LIMIT 1",
+                            resource_params,
+                        ).fetchone()
+                        if profile is None:
+                            continue
                     if query.max_mean_kld is not None and (
                         artifact["mean_kld"] is None
                         or artifact["mean_kld"] > query.max_mean_kld
