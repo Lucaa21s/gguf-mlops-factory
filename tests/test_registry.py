@@ -1,3 +1,5 @@
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -11,7 +13,7 @@ from gguf_mlops_factory.core.contracts import (
     ToolchainVersions,
 )
 from gguf_mlops_factory.registry import ModelCapabilityCatalog, RegistryStore
-from gguf_mlops_factory.registry.ingestion import ingest_manifest
+from gguf_mlops_factory.registry.ingestion import ingest_manifest, migrate_legacy_history
 
 
 @pytest.fixture
@@ -157,3 +159,71 @@ def test_registry_query_validates_bounds() -> None:
         RegistryQuery(min_context=0)
     with pytest.raises(ValueError):
         RegistryQuery(min_same_top_p_pct=101)
+
+
+
+def test_legacy_history_migration_resolves_artifacts_without_guessing(
+    store: RegistryStore, tmp_path: Path
+) -> None:
+    artifact_path = tmp_path / "model-Q4_K_M.gguf"
+    artifact_path.write_bytes(b"verified artifact payload")
+    digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
+    manifest = _manifest().model_copy(
+        update={
+            "files": (
+                ArtifactFileRecord(
+                    artifact_id="org/model:legacy",
+                    filename=artifact_path.name,
+                    role="weights",
+                    quant_type="Q4_K_M",
+                    sha256=digest,
+                    size_bytes=artifact_path.stat().st_size,
+                ),
+            )
+        }
+    )
+    store.register_manifest(manifest)
+
+    evals_dir = tmp_path / "evals"
+    evals_dir.mkdir()
+    (evals_dir / "quality.json").write_text(
+        json.dumps(
+            [
+                {
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                    "model_name": "org/model",
+                    "quant_type": "Q4_K_M",
+                    "model_path": str(artifact_path),
+                    "ppl": 4.5,
+                    "mean_kld": 0.02,
+                    "same_top_p_pct": 98.0,
+                    "status": "pass",
+                    "eval_fingerprint": "legacy-eval",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (evals_dir / "benchmarks.json").write_text(
+        json.dumps(
+            [
+                {
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                    "model_name": "org/model",
+                    "quant_type": "Q4_K_M",
+                    "depth": 4096,
+                    "pp_tok_s": 120.0,
+                    "tg_tok_s": 45.0,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    result = migrate_legacy_history(evals_dir, store)
+    assert result == {"quality": 1, "benchmarks": 1, "skipped": 0}
+
+    matches = store.query_capabilities(
+        RegistryQuery(max_mean_kld=0.05, min_same_top_p_pct=95.0)
+    )
+    assert matches == []  # Capability metadata is intentionally not inferred by migration.
