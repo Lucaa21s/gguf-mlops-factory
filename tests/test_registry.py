@@ -122,7 +122,11 @@ def test_quality_and_quant_filters_must_match_same_artifact(
         mean_kld=0.03,
         same_top_p_pct=97.0,
         status="pass",
-        protocol={"corpus_sha256": "f" * 64, "context": 4096},
+        protocol={
+            "eval_file_sha256": "f" * 64,
+            "base_gguf_sha256": "a" * 64,
+            "context_size": 4096,
+        },
     )
 
     result = store.query_capabilities(
@@ -135,6 +139,19 @@ def test_quality_and_quant_filters_must_match_same_artifact(
     assert len(result) == 1
     assert result[0]["matching_artifacts"][0]["mean_kld"] == 0.03
     assert result[0]["matching_artifacts"][0]["quant_type"] == "Q4_K_M"
+    protocol_match = store.query_capabilities(
+        RegistryQuery(
+            max_mean_kld=0.05,
+            eval_file_sha256="f" * 64,
+            baseline_sha256="a" * 64,
+            eval_context_size=4096,
+        )
+    )
+    assert len(protocol_match) == 1
+    protocol_mismatch = store.query_capabilities(
+        RegistryQuery(max_mean_kld=0.05, eval_file_sha256="0" * 64)
+    )
+    assert protocol_mismatch == []
 
     no_match = store.query_capabilities(
         RegistryQuery(quant_types=("Q4_K_M",), max_mean_kld=0.01)
