@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from typing import Annotated
 
@@ -7,12 +8,15 @@ from rich.table import Table
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
+from gguf_mlops_factory.core.contracts import ModelCapability, RegistryQuery
 from gguf_mlops_factory.core.exceptions import AppError
 from gguf_mlops_factory.core.logging import setup_logging
 from gguf_mlops_factory.evolution.benchmark import run_empirical_benchmark
 from gguf_mlops_factory.features.orchestrator import PipelineConfig, PipelineOrchestrator
 from gguf_mlops_factory.features.preflight import run_preflight
 from gguf_mlops_factory.features.quality import evaluate_quant_quality
+from gguf_mlops_factory.registry import ModelCapabilityCatalog, RegistryStore
+from gguf_mlops_factory.registry.ingestion import ingest_manifest
 
 app = typer.Typer(
     name="gguf-mlops-factory",
@@ -349,3 +353,104 @@ def cmd_eval_quality(
     except AppError as exc:
         console.print(f"[bold red]Quality Eval Failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
+
+registry_app = typer.Typer(
+    name="registry",
+    help="Inspect and manage the local SQLite model registry.",
+    no_args_is_help=True,
+)
+app.add_typer(registry_app, name="registry")
+
+
+def _registry_store() -> RegistryStore:
+    return RegistryStore(settings.data_dir / "registry.sqlite3")
+
+
+@registry_app.command("import-manifest")
+def cmd_registry_import_manifest(
+    manifest: Annotated[Path, typer.Argument(help="Path to an immutable MANIFEST.json.")],
+) -> None:
+    try:
+        imported = ingest_manifest(manifest, _registry_store())
+        console.print(
+            f"[bold green]Imported {imported.model_id} / {imported.build_id}[/bold green]"
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        console.print(f"[bold red]Manifest import failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@registry_app.command("add-capability")
+def cmd_registry_add_capability(
+    model_id: Annotated[str, typer.Option("--model-id", help="Canonical model identifier.")],
+    architecture: Annotated[str, typer.Option("--architecture", help="Model architecture.")],
+    max_context: Annotated[int, typer.Option("--max-context", min=1)],
+    modalities: Annotated[str, typer.Option("--modalities", help="Comma-separated: text,image,audio,video.")] = "text",
+    quants: Annotated[str, typer.Option("--quants", help="Comma-separated available quant types.")] = "",
+    vram: Annotated[str, typer.Option("--vram", help="Comma-separated QUANT=MB estimates.")] = "",
+    tool_calling: Annotated[bool, typer.Option("--tool-calling/--no-tool-calling")] = False,
+    structured_output: Annotated[bool, typer.Option("--structured-output/--no-structured-output")] = False,
+    embeddings: Annotated[bool, typer.Option("--embeddings/--no-embeddings")] = False,
+) -> None:
+    try:
+        vram_map: dict[str, int] = {}
+        for pair in filter(None, (part.strip() for part in vram.split(","))):
+            quant, value = pair.split("=", maxsplit=1)
+            vram_map[quant.strip()] = int(value)
+        capability = ModelCapability(
+            model_id=model_id,
+            architecture=architecture,
+            max_context=max_context,
+            modalities=tuple(filter(None, (item.strip() for item in modalities.split(",")))),
+            available_quants=tuple(filter(None, (item.strip() for item in quants.split(",")))),
+            estimated_vram_mb=vram_map,
+            tool_calling=tool_calling,
+            structured_output=structured_output,
+            embeddings=embeddings,
+        )
+        _registry_store().upsert_capability(capability)
+        console.print(f"[bold green]Capability registered:[/bold green] {model_id}")
+    except (ValueError, TypeError) as exc:
+        console.print(f"[bold red]Invalid capability:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+
+@registry_app.command("search")
+def cmd_registry_search(
+    modality: Annotated[list[str] | None, typer.Option("--modality", help="Required modality; repeatable.")] = None,
+    min_context: Annotated[int | None, typer.Option("--min-context", min=1)] = None,
+    max_vram_mb: Annotated[int | None, typer.Option("--max-vram-mb", min=1)] = None,
+    quant: Annotated[list[str] | None, typer.Option("--quant", help="Required quantization; repeatable.")] = None,
+    max_mean_kld: Annotated[float | None, typer.Option("--max-mean-kld", min=0)] = None,
+    min_top_p: Annotated[float | None, typer.Option("--min-top-p", min=0, max=100)] = None,
+    tool_calling: Annotated[bool, typer.Option("--tool-calling/--no-tool-calling")] = False,
+    structured_output: Annotated[bool, typer.Option("--structured-output/--no-structured-output")] = False,
+    embeddings: Annotated[bool, typer.Option("--embeddings/--no-embeddings")] = False,
+) -> None:
+    query = RegistryQuery(
+        required_modalities=tuple(modality or ()),
+        min_context=min_context,
+        max_vram_mb=max_vram_mb,
+        quant_types=tuple(quant or ()),
+        max_mean_kld=max_mean_kld,
+        min_same_top_p_pct=min_top_p,
+        require_tool_calling=tool_calling,
+        require_structured_output=structured_output,
+        require_embeddings=embeddings,
+    )
+    results = ModelCapabilityCatalog(_registry_store()).search(query)
+    table = Table(title="Model Capability Catalog")
+    for column in ("model_id", "architecture", "modalities", "max_context", "available_quants", "min_estimated_vram_mb", "validation_status"):
+        table.add_column(column)
+    for item in results:
+        table.add_row(
+            str(item["model_id"]),
+            str(item["architecture"]),
+            ", ".join(item["modalities"]),
+            str(item["max_context"]),
+            ", ".join(item["available_quants"]),
+            str(item["min_estimated_vram_mb"] or "unknown"),
+            str(item["validation_status"]),
+        )
+    console.print(table)
+    console.print(f"{len(results)} model(s) matched.")
