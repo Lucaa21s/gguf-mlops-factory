@@ -22,7 +22,7 @@ class LlamaCppAdapter(
     Preserves 100% backwards compatibility with existing imports and tests.
     """
 
-    def __init__(self, repo_url: str = "https://github.com/ggml-org/llama.cpp.git") -> None:
+    def __init__(self, repo_url: str = "https://github.com/ggml-org/llama.cpp") -> None:
         self.repo_url = repo_url
         self.repo_dir = settings.external_dir / "llama.cpp"
         self.build_dir = self.repo_dir / "build"
