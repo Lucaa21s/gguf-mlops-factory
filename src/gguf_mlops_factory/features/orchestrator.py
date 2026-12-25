@@ -1,8 +1,11 @@
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
 
+from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
+from gguf_mlops_factory.core.contracts import ParentArtifactRef
 from gguf_mlops_factory.core.logging import logger
 from gguf_mlops_factory.features.acquisition import acquire_model
 from gguf_mlops_factory.features.calibration import build_calibration_corpus
@@ -21,9 +24,37 @@ class PipelineConfig:
     outtype: str = "bf16"
     quant_types: list[str] | None = None
     use_imatrix: bool = True
+    external_corpus_path: Path | None = None
     hf_publish_repo_id: str | None = None
     private: bool = True
     enforce_ram_guard: bool = True
+
+
+def _hash_optional_file(path: Path | None) -> str:
+    if path is None or not path.exists() or not path.is_file():
+        return "none"
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            hasher.update(chunk)
+    return hasher.hexdigest()[:16]
+
+
+def compute_run_fingerprint(config: PipelineConfig, llama_cpp_commit: str | None) -> str:
+    quants = ",".join(sorted(config.quant_types)) if config.quant_types else "default"
+    corpus_hash = _hash_optional_file(config.external_corpus_path)
+    payload = "|".join(
+        [
+            f"repo={config.repo_id}",
+            f"rev={config.revision}",
+            f"outtype={config.outtype.lower()}",
+            f"quants={quants}",
+            f"imatrix={config.use_imatrix}",
+            f"corpus={corpus_hash}",
+            f"llama_cpp={llama_cpp_commit or 'unknown'}",
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 class PipelineOrchestrator:
@@ -47,8 +78,29 @@ class PipelineOrchestrator:
         self.state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
     def run(self) -> Path:
+        llama_commit = LlamaCppAdapter().get_repo_commit()
+        fingerprint = compute_run_fingerprint(self.config, llama_cpp_commit=llama_commit)
+
         state = self._load_state()
-        logger.info("pipeline_start", model_slug=self.config.model_slug, resume_keys=list(state))
+        previous_fp = state.get("run_fingerprint")
+        if previous_fp and previous_fp != fingerprint:
+            logger.warning(
+                "pipeline_state_invalidated",
+                model_slug=self.config.model_slug,
+                previous_fingerprint=previous_fp,
+                new_fingerprint=fingerprint,
+            )
+            state = {}
+
+        state["run_fingerprint"] = fingerprint
+        state["llama_cpp_commit"] = llama_commit or "unknown"
+        logger.info(
+            "pipeline_start",
+            model_slug=self.config.model_slug,
+            run_fingerprint=fingerprint,
+            llama_cpp_commit=llama_commit,
+            resume_keys=list(state),
+        )
 
         # Stage 1: Preflight
         run_preflight(enforce_ram_guard=self.config.enforce_ram_guard)
@@ -95,6 +147,7 @@ class PipelineOrchestrator:
                 corpus_path = build_calibration_corpus(
                     model_dir=model_dir,
                     model_slug=self.config.model_slug,
+                    external_corpus_path=self.config.external_corpus_path,
                 )
                 imatrix_path = generate_imatrix(
                     model_gguf=base_gguf,
@@ -115,15 +168,28 @@ class PipelineOrchestrator:
         self._save_state(state)
 
         # Stage 7: Packaging & Publishing
+        parents = [ParentArtifactRef(role="base_gguf", filename=base_gguf.name)]
+        if imatrix_path is not None:
+            parents.append(ParentArtifactRef(role="imatrix", filename=imatrix_path.name))
         bundle_dir = package_and_publish(
             model_slug=self.config.model_slug,
             artifacts=quantized_files,
             mmproj_gguf=mmproj_gguf,
             hf_repo_id=self.config.hf_publish_repo_id,
             private=self.config.private,
+            repo_id=self.config.repo_id,
+            model_revision=self.config.revision,
+            run_fingerprint=fingerprint,
+            llama_cpp_commit=llama_commit,
+            parent_artifacts=parents,
         )
         state["bundle_dir"] = str(bundle_dir)
         self._save_state(state)
 
-        logger.info("pipeline_completed", bundle_dir=str(bundle_dir))
+        logger.info(
+            "pipeline_completed",
+            bundle_dir=str(bundle_dir),
+            run_fingerprint=fingerprint,
+            llama_cpp_commit=llama_commit,
+        )
         return bundle_dir
