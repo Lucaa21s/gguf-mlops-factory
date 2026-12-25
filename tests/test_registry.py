@@ -1,0 +1,159 @@
+from pathlib import Path
+
+import pytest
+
+from gguf_mlops_factory.core.contracts import (
+    ArtifactFileRecord,
+    ArtifactManifest,
+    ModelCapability,
+    ParentArtifactRef,
+    RegistryQuery,
+    ToolchainVersions,
+)
+from gguf_mlops_factory.registry import ModelCapabilityCatalog, RegistryStore
+from gguf_mlops_factory.registry.ingestion import ingest_manifest
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> RegistryStore:
+    return RegistryStore(tmp_path / "registry.sqlite3")
+
+
+def _manifest() -> ArtifactManifest:
+    return ArtifactManifest(
+        manifest_id="manifest-abc",
+        model_id="org/model",
+        model_revision="a" * 40,
+        build_id="build-abc",
+        run_fingerprint="run-abc",
+        build_parameters_hash="b" * 64,
+        toolchain_versions=ToolchainVersions(
+            llama_cpp_commit="c" * 40,
+            python_version="3.13.0",
+            cuda_arch="86",
+        ),
+        parent_artifacts=(
+            ParentArtifactRef(role="base_gguf", filename="model-bf16.gguf", sha256="d" * 64),
+        ),
+        files=(
+            ArtifactFileRecord(
+                artifact_id="org/model:artifact-abc",
+                filename="model-Q4_K_M.gguf",
+                role="weights",
+                quant_type="Q4_K_M",
+                sha256="e" * 64,
+                size_bytes=1024,
+                delivery_mode="copy",
+            ),
+        ),
+    )
+
+
+def test_registry_initializes_and_is_idempotent(tmp_path: Path) -> None:
+    path = tmp_path / "nested" / "registry.sqlite3"
+    RegistryStore(path)
+    RegistryStore(path)
+    assert path.exists()
+
+
+def test_manifest_registration_and_ingestion_are_idempotent(
+    store: RegistryStore, tmp_path: Path
+) -> None:
+    manifest = _manifest()
+    path = tmp_path / "MANIFEST.json"
+    path.write_text(manifest.model_dump_json(), encoding="utf-8")
+
+    imported = ingest_manifest(path, store)
+    store.register_manifest(imported)
+
+    results = store.query_capabilities(RegistryQuery())
+    assert results == []  # Manifest ingestion does not invent model capabilities.
+
+
+def test_catalog_filters_modalities_context_and_resource_profile(
+    store: RegistryStore,
+) -> None:
+    store.upsert_capability(
+        ModelCapability(
+            model_id="org/vision-model",
+            architecture="qwen2_vl",
+            modalities=("text", "image"),
+            max_context=32768,
+            available_quants=("Q4_K_M",),
+            estimated_vram_mb={"Q4_K_M": 7600},
+            validation_status="pass",
+        )
+    )
+    catalog = ModelCapabilityCatalog(store)
+    results = catalog.search(
+        RegistryQuery(
+            required_modalities=("text", "image"),
+            min_context=8192,
+            max_vram_mb=8000,
+            quant_types=("Q4_K_M",),
+            validation_status="pass",
+        )
+    )
+    assert [item["model_id"] for item in results] == ["org/vision-model"]
+    assert results[0]["min_estimated_vram_mb"] == 7600
+
+
+def test_quality_and_quant_filters_must_match_same_artifact(
+    store: RegistryStore,
+) -> None:
+    store.register_manifest(_manifest())
+    store.upsert_capability(
+        ModelCapability(
+            model_id="org/model",
+            architecture="llama",
+            max_context=8192,
+            available_quants=("Q4_K_M",),
+            validation_status="pass",
+        )
+    )
+    store.add_evaluation(
+        eval_id="eval-abc",
+        artifact_id="org/model:artifact-abc",
+        eval_fingerprint="fingerprint-abc",
+        ppl=5.2,
+        mean_kld=0.03,
+        same_top_p_pct=97.0,
+        status="pass",
+        protocol={"corpus_sha256": "f" * 64, "context": 4096},
+    )
+
+    result = store.query_capabilities(
+        RegistryQuery(
+            quant_types=("Q4_K_M",),
+            max_mean_kld=0.05,
+            min_same_top_p_pct=95.0,
+        )
+    )
+    assert len(result) == 1
+
+    no_match = store.query_capabilities(
+        RegistryQuery(quant_types=("Q4_K_M",), max_mean_kld=0.01)
+    )
+    assert no_match == []
+
+
+def test_capability_upsert_replaces_estimated_profiles(store: RegistryStore) -> None:
+    capability = ModelCapability(
+        model_id="org/text-model",
+        architecture="llama",
+        max_context=8192,
+        estimated_vram_mb={"Q4_K_M": 7000},
+    )
+    store.upsert_capability(capability)
+    store.upsert_capability(capability)
+
+    results = store.query_capabilities(RegistryQuery(max_vram_mb=7500))
+    assert len(results) == 1
+    assert results[0]["min_estimated_vram_mb"] == 7000
+
+
+def test_registry_query_validates_bounds() -> None:
+    with pytest.raises(ValueError):
+        RegistryQuery(min_context=0)
+    with pytest.raises(ValueError):
+        RegistryQuery(min_same_top_p_pct=101)
