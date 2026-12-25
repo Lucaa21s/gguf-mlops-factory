@@ -106,7 +106,7 @@ Opções úteis:
 - `src/gguf_mlops_factory/adapters/`: Integração real com `nvidia-smi`/CIM Windows, `cmake`/`llama.cpp` (Papéis 1 a 5) e `huggingface-hub` (`hf_transfer`).
 - `src/gguf_mlops_factory/features/`: Os estágios do pipeline (`preflight`, `acquisition`, `conversion`, `calibration`, `imatrix`, `quantizer`, `quality`, `publisher`, `orchestrator`).
 - `src/gguf_mlops_factory/evolution/`: Benchmark empírico (`llama-bench`) e destilação automática de lições para `AGENTS.md` e `.github/skills/`.
-- `tests/`: Suíte de testes reais e unitários (`23/23 passing`).
+- `tests/`: Suíte de testes reais e unitários (`pytest`).
 
 
 ## Registry SQLite e Model Capability Catalog
