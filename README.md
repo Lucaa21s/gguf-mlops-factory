@@ -106,4 +106,57 @@ Opções úteis:
 - `src/gguf_mlops_factory/adapters/`: Integração real com `nvidia-smi`/CIM Windows, `cmake`/`llama.cpp` (Papéis 1 a 5) e `huggingface-hub` (`hf_transfer`).
 - `src/gguf_mlops_factory/features/`: Os estágios do pipeline (`preflight`, `acquisition`, `conversion`, `calibration`, `imatrix`, `quantizer`, `quality`, `publisher`, `orchestrator`).
 - `src/gguf_mlops_factory/evolution/`: Benchmark empírico (`llama-bench`) e destilação automática de lições para `AGENTS.md` e `.github/skills/`.
-- `tests/`: Suíte de testes reais e unitários (`23/23 passing`).
+- `tests/`: Suíte de testes reais e unitários (`pytest`).
+
+
+## Registry SQLite e Model Capability Catalog
+
+A publicação local registra automaticamente o `MANIFEST.json` no banco
+`data/registry.sqlite3`. Manifestos já existentes podem ser importados explicitamente:
+
+```powershell
+uv run gguf-mlops-factory registry import-manifest .\outputs\model-release\MANIFEST.json
+```
+
+Registre metadados funcionais e estimativas de memória:
+
+```powershell
+uv run gguf-mlops-factory registry add-capability `
+  --model-id org/model `
+  --architecture llama `
+  --max-context 32768 `
+  --modalities text,image `
+  --quants Q4_K_M,Q5_K_M `
+  --vram Q4_K_M=7600,Q5_K_M=9000
+```
+
+Consulte o catálogo combinando modalidade, contexto, quantização, VRAM e métricas
+de avaliação:
+
+```powershell
+uv run gguf-mlops-factory registry search `
+  --modality text `
+  --modality image `
+  --min-context 8192 `
+  --max-vram-mb 8192 `
+  --quant Q4_K_M `
+  --max-mean-kld 0.05 `
+  --min-top-p 95 `
+  --eval-file-sha256 <CORPUS_SHA256> `
+  --eval-context-size 4096
+```
+
+Migre históricos legados quando os artefatos puderem ser resolvidos sem ambiguidade:
+
+```powershell
+uv run gguf-mlops-factory registry migrate-history
+```
+
+O catálogo não infere capacidades a partir do nome do modelo. Os metadados funcionais
+são cadastrados explicitamente. Métricas de qualidade são associadas ao SHA-256 do
+artefato e, quando a consulta combina quantização e qualidade, ambos os filtros precisam
+corresponder ao mesmo artefato. Estimativas de VRAM são identificadas como estimativas;
+perfis medidos podem ser registrados separadamente. Para evitar comparações de qualidade
+entre protocolos diferentes, as consultas também aceitam SHA-256 do corpus e baseline,
+além do contexto de avaliação. Os resultados incluem os artefatos e avaliações que
+efetivamente satisfizeram os filtros.

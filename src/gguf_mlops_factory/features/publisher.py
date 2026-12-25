@@ -19,6 +19,7 @@ from gguf_mlops_factory.core.contracts import (
 )
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.logging import logger
+from gguf_mlops_factory.registry import RegistryStore
 
 
 def _infer_role_and_quant(filename: str) -> tuple[ArtifactRole, str | None]:
@@ -203,6 +204,8 @@ def package_and_publish(
         tmp_manifest = bundle_dir / f".MANIFEST.{uuid.uuid4().hex}.tmp"
         tmp_manifest.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
         os.replace(tmp_manifest, manifest_path)
+
+    RegistryStore(settings.data_dir / "registry.sqlite3").register_manifest(manifest)
 
     logger.info(
         "release_bundle_packaged",

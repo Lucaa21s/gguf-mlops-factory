@@ -1,321 +1,627 @@
+"""SQLite persistence for models, builds, artifacts, capabilities, and evaluations."""
+
 import json
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.contracts import (
-    ArtifactFileRecord,
     ArtifactManifest,
-    ArtifactRole,
     ModelCapability,
-    ValidationStatus,
+    RegistryQuery,
 )
-from gguf_mlops_factory.core.exceptions import PipelineError
 
-Modality = Literal["text", "image", "audio", "video"]
-
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS manifests (
-    manifest_id TEXT PRIMARY KEY,
-    schema_version TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    model_id TEXT NOT NULL,
-    model_revision TEXT NOT NULL,
-    build_id TEXT NOT NULL,
-    run_fingerprint TEXT NOT NULL,
-    build_parameters_hash TEXT NOT NULL,
-    llama_cpp_commit TEXT NOT NULL,
-    cuda_arch TEXT NOT NULL,
-    validation_status TEXT NOT NULL,
-    manifest_json TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS artifacts (
-    artifact_id TEXT PRIMARY KEY,
-    manifest_id TEXT NOT NULL,
-    model_id TEXT NOT NULL,
-    filename TEXT NOT NULL,
-    role TEXT NOT NULL,
-    quant_type TEXT,
-    sha256 TEXT NOT NULL,
-    size_bytes INTEGER NOT NULL,
-    delivery_mode TEXT NOT NULL,
-    FOREIGN KEY (manifest_id) REFERENCES manifests (manifest_id)
-);
-
-CREATE TABLE IF NOT EXISTS evals (
-    eval_id TEXT PRIMARY KEY,
-    model_id TEXT NOT NULL,
-    artifact_id TEXT,
-    quant_type TEXT NOT NULL,
-    eval_fingerprint TEXT NOT NULL,
-    ppl REAL,
-    mean_kld REAL,
-    same_top_p_pct REAL,
-    status TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS capabilities (
-    model_id TEXT PRIMARY KEY,
-    architecture TEXT NOT NULL,
-    modalities_json TEXT NOT NULL,
-    max_context INTEGER NOT NULL,
-    tool_calling INTEGER NOT NULL,
-    structured_output INTEGER NOT NULL,
-    embeddings INTEGER NOT NULL,
-    available_quants_json TEXT NOT NULL,
-    estimated_vram_json TEXT NOT NULL,
-    eval_id TEXT,
-    validation_status TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_artifacts_model ON artifacts (model_id, role, quant_type);
-CREATE INDEX IF NOT EXISTS idx_evals_model ON evals (model_id, status, mean_kld);
-CREATE INDEX IF NOT EXISTS idx_capabilities_status ON capabilities (validation_status);
-"""
+_SCHEMA_VERSION = 3
 
 
-class ArtifactRegistryStore:
-    """SQLite-backed artifact registry and Model Capability Catalog."""
+class RegistryStore:
+    """Small SQLite repository; each operation owns a short-lived connection."""
 
-    def __init__(self, db_path: Path | None = None) -> None:
-        self.db_path = db_path if db_path is not None else settings.data_dir / "registry.db"
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
-            conn.executescript(_SCHEMA_SQL)
+    def __init__(self, database_path: Path) -> None:
+        self.database_path = database_path
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self.initialize()
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON;")
+        connection = sqlite3.connect(self.database_path, timeout=30.0)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 30000")
         try:
-            yield conn
-            conn.commit()
+            yield connection
+            connection.commit()
         except Exception:
-            conn.rollback()
+            connection.rollback()
             raise
         finally:
-            conn.close()
+            connection.close()
+
+    def initialize(self) -> None:
+        with self._connect() as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
+            version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            if version > _SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Registry schema version {version} is newer than supported "
+                    f"version {_SCHEMA_VERSION}."
+                )
+            if version == 0:
+                connection.executescript(
+                    """
+                    CREATE TABLE models (
+                        model_id TEXT PRIMARY KEY,
+                        architecture TEXT NOT NULL,
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    CREATE TABLE builds (
+                        build_id TEXT PRIMARY KEY,
+                        model_id TEXT NOT NULL REFERENCES models(model_id),
+                        manifest_id TEXT NOT NULL UNIQUE,
+                        model_revision TEXT NOT NULL,
+                        run_fingerprint TEXT NOT NULL,
+                        build_parameters_hash TEXT NOT NULL,
+                        validation_status TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE TABLE artifacts (
+                        artifact_id TEXT PRIMARY KEY,
+                        build_id TEXT NOT NULL REFERENCES builds(build_id),
+                        filename TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        quant_type TEXT,
+                        sha256 TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
+                        delivery_mode TEXT NOT NULL,
+                        UNIQUE(build_id, filename)
+                    );
+                    CREATE TABLE capabilities (
+                        model_id TEXT PRIMARY KEY REFERENCES models(model_id),
+                        architecture TEXT NOT NULL,
+                        modalities_json TEXT NOT NULL,
+                        max_context INTEGER NOT NULL CHECK(max_context > 0),
+                        tool_calling INTEGER NOT NULL,
+                        structured_output INTEGER NOT NULL,
+                        embeddings INTEGER NOT NULL,
+                        available_quants_json TEXT NOT NULL,
+                        validation_status TEXT NOT NULL,
+                        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    CREATE TABLE resource_profiles (
+                        profile_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        model_id TEXT NOT NULL REFERENCES models(model_id),
+                        quant_type TEXT NOT NULL,
+                        estimated_vram_mb INTEGER NOT NULL CHECK(estimated_vram_mb > 0),
+                        context_size INTEGER,
+                        gpu_name TEXT,
+                        measured INTEGER NOT NULL DEFAULT 0,
+                        source TEXT NOT NULL DEFAULT 'estimate',
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    );
+                    CREATE TABLE evaluations (
+                        eval_id TEXT PRIMARY KEY,
+                        artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),
+                        eval_fingerprint TEXT NOT NULL,
+                        ppl REAL,
+                        mean_kld REAL,
+                        same_top_p_pct REAL,
+                        status TEXT NOT NULL,
+                        protocol_json TEXT NOT NULL DEFAULT '{}',
+                        created_at TEXT NOT NULL,
+                        UNIQUE(artifact_id, eval_fingerprint)
+                    );
+                    CREATE TABLE benchmarks (
+                        benchmark_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),
+                        depth INTEGER NOT NULL,
+                        pp_tok_s REAL NOT NULL,
+                        tg_tok_s REAL NOT NULL,
+                        gpu_name TEXT,
+                        driver_version TEXT,
+                        llama_cpp_commit TEXT,
+                        created_at TEXT NOT NULL
+                    );
+                    CREATE INDEX idx_artifacts_quant ON artifacts(quant_type);
+                    CREATE INDEX idx_evaluations_quality ON evaluations(mean_kld, same_top_p_pct);
+                    CREATE INDEX idx_resources_vram ON resource_profiles(estimated_vram_mb);
+                    CREATE INDEX idx_benchmarks_artifact ON benchmarks(artifact_id, depth);
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_benchmarks_dedupe
+                        ON benchmarks(artifact_id, depth, pp_tok_s, tg_tok_s, created_at);
+                    PRAGMA user_version = 1;
+                    """
+                )
+            if version < 2:
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_benchmarks_dedupe "
+                    "ON benchmarks(artifact_id, depth, pp_tok_s, tg_tok_s, created_at)"
+                )
+                connection.execute("PRAGMA user_version = 2")
+            if version < 3:
+                connection.execute(
+                    "ALTER TABLE builds ADD COLUMN llama_cpp_commit TEXT NOT NULL DEFAULT 'unknown'"
+                )
+                connection.execute(
+                    "ALTER TABLE builds ADD COLUMN python_version TEXT NOT NULL DEFAULT 'unknown'"
+                )
+                connection.execute(
+                    "ALTER TABLE builds ADD COLUMN cuda_arch TEXT NOT NULL DEFAULT 'unknown'"
+                )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS parent_artifacts (
+                        build_id TEXT NOT NULL REFERENCES builds(build_id),
+                        role TEXT NOT NULL,
+                        filename TEXT NOT NULL,
+                        sha256 TEXT,
+                        PRIMARY KEY(build_id, role, filename)
+                    )
+                    """
+                )
+                connection.execute("PRAGMA user_version = 3")
 
     def register_manifest(self, manifest: ArtifactManifest) -> None:
-        """Persist an immutable build manifest and its artifact records atomically."""
-        payload = manifest.model_dump_json()
-        with self._connect() as conn:
-            existing = conn.execute(
-                "SELECT build_parameters_hash FROM manifests WHERE manifest_id = ?",
-                (manifest.manifest_id,),
+        with self._connect() as connection:
+            existing_build = connection.execute(
+                "SELECT manifest_id FROM builds WHERE build_id=?",
+                (manifest.build_id,),
             ).fetchone()
-            if existing is not None:
-                if existing["build_parameters_hash"] == manifest.build_parameters_hash:
-                    return
-                raise PipelineError(
-                    f"Refusing to overwrite immutable manifest '{manifest.manifest_id}'."
+            if existing_build is not None and existing_build["manifest_id"] != manifest.manifest_id:
+                raise ValueError(
+                    f"Build '{manifest.build_id}' is already bound to another immutable manifest."
                 )
-
-            conn.execute(
+            for item in manifest.files:
+                registry_artifact_id = f"{manifest.build_id}:{item.artifact_id}"
+                existing_artifact = connection.execute(
+                    "SELECT sha256, build_id FROM artifacts WHERE artifact_id=?",
+                    (registry_artifact_id,),
+                ).fetchone()
+                if existing_artifact is not None and (
+                    existing_artifact["sha256"] != item.sha256
+                    or existing_artifact["build_id"] != manifest.build_id
+                ):
+                    raise ValueError(
+                        f"Artifact ID '{item.artifact_id}' is already bound to different content "
+                        "within this build."
+                    )
+            connection.execute(
                 """
-                INSERT INTO manifests (
-                    manifest_id, schema_version, created_at, model_id, model_revision,
-                    build_id, run_fingerprint, build_parameters_hash, llama_cpp_commit,
-                    cuda_arch, validation_status, manifest_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO models(model_id, architecture)
+                VALUES (?, ?)
+                ON CONFLICT(model_id) DO NOTHING
+                """,
+                (manifest.model_id, "unknown"),
+            )
+            connection.execute(
+                """
+                INSERT INTO builds(
+                    build_id, model_id, manifest_id, model_revision, run_fingerprint,
+                    build_parameters_hash, validation_status, created_at,
+                    llama_cpp_commit, python_version, cuda_arch
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(build_id) DO NOTHING
                 """,
                 (
-                    manifest.manifest_id,
-                    manifest.schema_version,
-                    manifest.created_at,
-                    manifest.model_id,
-                    manifest.model_revision,
                     manifest.build_id,
+                    manifest.model_id,
+                    manifest.manifest_id,
+                    manifest.model_revision,
                     manifest.run_fingerprint,
                     manifest.build_parameters_hash,
-                    manifest.toolchain_versions.llama_cpp_commit,
-                    manifest.toolchain_versions.cuda_arch,
                     manifest.validation_status,
-                    payload,
+                    manifest.created_at,
+                    manifest.toolchain_versions.llama_cpp_commit,
+                    manifest.toolchain_versions.python_version,
+                    manifest.toolchain_versions.cuda_arch,
                 ),
             )
-            for rec in manifest.files:
-                conn.execute(
+            for parent in manifest.parent_artifacts:
+                connection.execute(
                     """
-                    INSERT OR IGNORE INTO artifacts (
-                        artifact_id, manifest_id, model_id, filename, role,
-                        quant_type, sha256, size_bytes, delivery_mode
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO parent_artifacts(build_id, role, filename, sha256)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(build_id, role, filename) DO NOTHING
+                    """,
+                    (manifest.build_id, parent.role, parent.filename, parent.sha256),
+                )
+            for item in manifest.files:
+                connection.execute(
+                    """
+                    INSERT INTO artifacts(
+                        artifact_id, build_id, filename, role, quant_type,
+                        sha256, size_bytes, delivery_mode
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(artifact_id) DO NOTHING
                     """,
                     (
-                        rec.artifact_id,
-                        manifest.manifest_id,
-                        manifest.model_id,
-                        rec.filename,
-                        rec.role,
-                        rec.quant_type,
-                        rec.sha256,
-                        rec.size_bytes,
-                        rec.delivery_mode,
+                        f"{manifest.build_id}:{item.artifact_id}",
+                        manifest.build_id,
+                        item.filename,
+                        item.role,
+                        item.quant_type,
+                        item.sha256,
+                        item.size_bytes,
+                        item.delivery_mode,
                     ),
                 )
 
-    def record_eval(
+    def upsert_capability(self, capability: ModelCapability) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO models(model_id, architecture) VALUES (?, ?) "
+                "ON CONFLICT(model_id) DO UPDATE SET architecture=excluded.architecture",
+                (capability.model_id, capability.architecture),
+            )
+            connection.execute(
+                """
+                INSERT INTO capabilities(
+                    model_id, architecture, modalities_json, max_context,
+                    tool_calling, structured_output, embeddings,
+                    available_quants_json, validation_status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(model_id) DO UPDATE SET
+                    architecture=excluded.architecture,
+                    modalities_json=excluded.modalities_json,
+                    max_context=excluded.max_context,
+                    tool_calling=excluded.tool_calling,
+                    structured_output=excluded.structured_output,
+                    embeddings=excluded.embeddings,
+                    available_quants_json=excluded.available_quants_json,
+                    validation_status=excluded.validation_status,
+                    updated_at=CURRENT_TIMESTAMP
+                """,
+                (
+                    capability.model_id,
+                    capability.architecture,
+                    json.dumps(capability.modalities),
+                    capability.max_context,
+                    int(capability.tool_calling),
+                    int(capability.structured_output),
+                    int(capability.embeddings),
+                    json.dumps(capability.available_quants),
+                    capability.validation_status,
+                ),
+            )
+            connection.execute(
+                "DELETE FROM resource_profiles WHERE model_id=? AND source='capability-estimate'",
+                (capability.model_id,),
+            )
+            for quant_type, vram_mb in capability.estimated_vram_mb.items():
+                connection.execute(
+                    """
+                    INSERT INTO resource_profiles(
+                        model_id, quant_type, estimated_vram_mb, source
+                    ) VALUES (?, ?, ?, 'capability-estimate')
+                    """,
+                    (capability.model_id, quant_type, vram_mb),
+                )
+
+    def find_unique_artifact_id(self, model_id: str, quant_type: str) -> str | None:
+        """Return an artifact only when model and quant identify exactly one record."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT a.artifact_id
+                FROM artifacts a
+                JOIN builds b ON b.build_id=a.build_id
+                WHERE b.model_id=? AND a.quant_type=?
+                LIMIT 2
+                """,
+                (model_id, quant_type),
+            ).fetchall()
+        return str(rows[0]["artifact_id"]) if len(rows) == 1 else None
+
+    def find_artifact_id_by_sha256(self, sha256: str) -> str | None:
+        """Resolve an artifact by its full content digest."""
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT artifact_id FROM artifacts WHERE sha256=? ORDER BY artifact_id LIMIT 1",
+                (sha256,),
+            ).fetchone()
+        return str(row["artifact_id"]) if row is not None else None
+
+    def add_resource_profile(
         self,
-        eval_id: str,
         model_id: str,
         quant_type: str,
-        eval_fingerprint: str,
-        status: ValidationStatus,
-        ppl: float | None = None,
-        mean_kld: float | None = None,
-        same_top_p_pct: float | None = None,
-        artifact_id: str | None = None,
+        estimated_vram_mb: int,
+        context_size: int | None = None,
+        gpu_name: str | None = None,
+        measured: bool = False,
+        source: str = "manual",
     ) -> None:
-        now = datetime.now(UTC).isoformat()
-        with self._connect() as conn:
-            conn.execute(
+        if estimated_vram_mb <= 0:
+            raise ValueError("estimated_vram_mb must be greater than zero.")
+        if context_size is not None and context_size <= 0:
+            raise ValueError("context_size must be greater than zero when provided.")
+        with self._connect() as connection:
+            model_exists = connection.execute(
+                "SELECT 1 FROM models WHERE model_id=?",
+                (model_id,),
+            ).fetchone()
+            if model_exists is None:
+                raise ValueError(
+                    f"Model '{model_id}' must be registered before adding resource profiles."
+                )
+            connection.execute(
                 """
-                INSERT OR REPLACE INTO evals (
-                    eval_id, model_id, artifact_id, quant_type, eval_fingerprint,
-                    ppl, mean_kld, same_top_p_pct, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO resource_profiles(
+                    model_id, quant_type, estimated_vram_mb, context_size,
+                    gpu_name, measured, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    model_id,
+                    quant_type,
+                    estimated_vram_mb,
+                    context_size,
+                    gpu_name,
+                    int(measured),
+                    source,
+                ),
+            )
+
+    def add_evaluation(
+        self,
+        eval_id: str,
+        artifact_id: str,
+        eval_fingerprint: str,
+        ppl: float | None,
+        mean_kld: float | None,
+        same_top_p_pct: float | None,
+        status: str,
+        protocol: dict[str, Any] | None = None,
+        created_at: str = "",
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO evaluations(
+                    eval_id, artifact_id, eval_fingerprint, ppl, mean_kld,
+                    same_top_p_pct, status, protocol_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP))
+                ON CONFLICT(artifact_id, eval_fingerprint) DO NOTHING
                 """,
                 (
                     eval_id,
-                    model_id,
                     artifact_id,
-                    quant_type,
                     eval_fingerprint,
                     ppl,
                     mean_kld,
                     same_top_p_pct,
                     status,
-                    now,
+                    json.dumps(protocol or {}, sort_keys=True),
+                    created_at,
                 ),
             )
 
-    def best_eval_for_model(self, model_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
-            row = conn.execute(
+    def add_benchmark(
+        self,
+        artifact_id: str,
+        depth: int,
+        pp_tok_s: float,
+        tg_tok_s: float,
+        gpu_name: str | None = None,
+        driver_version: str | None = None,
+        llama_cpp_commit: str | None = None,
+        created_at: str = "",
+    ) -> None:
+        with self._connect() as connection:
+            connection.execute(
                 """
-                SELECT * FROM evals
-                WHERE model_id = ? AND mean_kld IS NOT NULL
-                ORDER BY mean_kld ASC, COALESCE(same_top_p_pct, 0.0) DESC
-                LIMIT 1
-                """,
-                (model_id,),
-            ).fetchone()
-        return dict(row) if row is not None else None
-
-    def upsert_capability(self, capability: ModelCapability) -> None:
-        now = datetime.now(UTC).isoformat()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO capabilities (
-                    model_id, architecture, modalities_json, max_context,
-                    tool_calling, structured_output, embeddings,
-                    available_quants_json, estimated_vram_json, eval_id,
-                    validation_status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO benchmarks(
+                    artifact_id, depth, pp_tok_s, tg_tok_s, gpu_name,
+                    driver_version, llama_cpp_commit, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP))
+                ON CONFLICT DO NOTHING
                 """,
                 (
-                    capability.model_id,
-                    capability.architecture,
-                    json.dumps(list(capability.modalities)),
-                    capability.max_context,
-                    int(capability.tool_calling),
-                    int(capability.structured_output),
-                    int(capability.embeddings),
-                    json.dumps(list(capability.available_quants)),
-                    json.dumps(capability.estimated_vram_mb),
-                    capability.eval_id,
-                    capability.validation_status,
-                    now,
+                    artifact_id,
+                    depth,
+                    pp_tok_s,
+                    tg_tok_s,
+                    gpu_name,
+                    driver_version,
+                    llama_cpp_commit,
+                    created_at,
                 ),
             )
 
-    def query_models(
-        self,
-        modality: Modality | None = None,
-        min_context: int = 0,
-        tool_calling: bool | None = None,
-        max_vram_mb: int | None = None,
-        only_passing: bool = False,
-    ) -> list[ModelCapability]:
-        clauses = ["max_context >= ?"]
-        params: list[Any] = [min_context]
-        if tool_calling is not None:
-            clauses.append("tool_calling = ?")
-            params.append(int(tool_calling))
-        if only_passing:
-            clauses.append("validation_status = 'pass'")
-
-        sql = f"SELECT * FROM capabilities WHERE {' AND '.join(clauses)} ORDER BY model_id ASC"
-        with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
-
-        results: list[ModelCapability] = []
-        for row in rows:
-            modalities = tuple(json.loads(row["modalities_json"]))
-            if modality is not None and modality not in modalities:
-                continue
-            vram_map: dict[str, int] = json.loads(row["estimated_vram_json"])
-            if max_vram_mb is not None and vram_map and min(vram_map.values()) > max_vram_mb:
-                continue
-            results.append(
-                ModelCapability(
-                    model_id=str(row["model_id"]),
-                    architecture=str(row["architecture"]),
-                    modalities=modalities,
-                    max_context=int(row["max_context"]),
-                    tool_calling=bool(row["tool_calling"]),
-                    structured_output=bool(row["structured_output"]),
-                    embeddings=bool(row["embeddings"]),
-                    available_quants=tuple(json.loads(row["available_quants_json"])),
-                    estimated_vram_mb={str(k): int(v) for k, v in vram_map.items()},
-                    eval_id=row["eval_id"],
-                    validation_status=row["validation_status"],
-                )
-            )
-        return results
-
-    def list_artifacts(
-        self,
-        model_id: str | None = None,
-        role: ArtifactRole | None = None,
-        quant_type: str | None = None,
-    ) -> list[ArtifactFileRecord]:
-        clauses: list[str] = []
+    def query_capabilities(self, query: RegistryQuery) -> list[dict[str, Any]]:
+        clauses = ["1=1"]
         params: list[Any] = []
-        if model_id is not None:
-            clauses.append("model_id = ?")
-            params.append(model_id)
-        if role is not None:
-            clauses.append("role = ?")
-            params.append(role)
-        if quant_type is not None:
-            clauses.append("quant_type = ?")
-            params.append(quant_type)
-
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM artifacts {where} ORDER BY filename ASC"
-        with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
-
-        return [
-            ArtifactFileRecord(
-                artifact_id=str(row["artifact_id"]),
-                filename=str(row["filename"]),
-                role=row["role"],
-                quant_type=row["quant_type"],
-                sha256=str(row["sha256"]),
-                size_bytes=int(row["size_bytes"]),
-                delivery_mode=row["delivery_mode"],
+        if query.required_modalities:
+            for modality in query.required_modalities:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM json_each(c.modalities_json) WHERE value = ?)"
+                )
+                params.append(modality)
+        if query.min_context is not None:
+            clauses.append("c.max_context >= ?")
+            params.append(query.min_context)
+        if query.require_tool_calling:
+            clauses.append("c.tool_calling = 1")
+        if query.require_structured_output:
+            clauses.append("c.structured_output = 1")
+        if query.require_embeddings:
+            clauses.append("c.embeddings = 1")
+        if query.validation_status is not None:
+            clauses.append("c.validation_status = ?")
+            params.append(query.validation_status)
+        if query.max_vram_mb is not None:
+            resource_filter = (
+                "EXISTS (SELECT 1 FROM resource_profiles r WHERE r.model_id=c.model_id "
+                "AND r.estimated_vram_mb <= ? "
+                "AND (r.context_size IS NULL OR r.context_size >= COALESCE(?, 1))"
             )
-            for row in rows
-        ]
+            params.extend((query.max_vram_mb, query.min_context))
+            if query.quant_types:
+                placeholders = ",".join("?" for _ in query.quant_types)
+                resource_filter += f" AND r.quant_type IN ({placeholders})"
+                params.extend(query.quant_types)
+            if query.measured_vram_only:
+                resource_filter += " AND r.measured = 1"
+            clauses.append(resource_filter + ")")
+        needs_eval = any(
+            (
+                query.max_mean_kld is not None,
+                query.min_same_top_p_pct is not None,
+                query.eval_file_sha256 is not None,
+                query.baseline_sha256 is not None,
+                query.eval_context_size is not None,
+                query.evaluation_status is not None,
+            )
+        )
+        if needs_eval:
+            artifact_filters = ["b.model_id=c.model_id"]
+            artifact_params: list[Any] = []
+            artifact_from = "artifacts a JOIN builds b ON b.build_id=a.build_id"
+            if query.quant_types:
+                placeholders = ",".join("?" for _ in query.quant_types)
+                artifact_filters.append(f"a.quant_type IN ({placeholders})")
+                artifact_params.extend(query.quant_types)
+            artifact_from += " JOIN evaluations e ON e.artifact_id=a.artifact_id"
+            if query.max_mean_kld is not None:
+                artifact_filters.append("e.mean_kld <= ?")
+                artifact_params.append(query.max_mean_kld)
+            if query.min_same_top_p_pct is not None:
+                artifact_filters.append("e.same_top_p_pct >= ?")
+                artifact_params.append(query.min_same_top_p_pct)
+            if query.eval_file_sha256 is not None:
+                artifact_filters.append("json_extract(e.protocol_json, '$.eval_file_sha256') = ?")
+                artifact_params.append(query.eval_file_sha256)
+            if query.baseline_sha256 is not None:
+                artifact_filters.append("json_extract(e.protocol_json, '$.base_gguf_sha256') = ?")
+                artifact_params.append(query.baseline_sha256)
+            if query.eval_context_size is not None:
+                artifact_filters.append("json_extract(e.protocol_json, '$.context_size') = ?")
+                artifact_params.append(query.eval_context_size)
+            if query.evaluation_status is not None:
+                artifact_filters.append("e.status = ?")
+                artifact_params.append(query.evaluation_status)
+            clauses.append(
+                f"EXISTS (SELECT 1 FROM {artifact_from} WHERE "
+                + " AND ".join(artifact_filters)
+                + ")"
+            )
+            params.extend(artifact_params)
+        elif query.quant_types:
+            placeholders = ",".join("?" for _ in query.quant_types)
+            clauses.append(
+                "EXISTS (SELECT 1 FROM json_each(c.available_quants_json) "
+                f"WHERE value IN ({placeholders}))"
+            )
+            params.extend(query.quant_types)
+
+        profile_filter = "r.model_id=c.model_id"
+        profile_params: list[Any] = []
+        if query.quant_types:
+            placeholders = ",".join("?" for _ in query.quant_types)
+            profile_filter += f" AND r.quant_type IN ({placeholders})"
+            profile_params.extend(query.quant_types)
+        if query.min_context is not None:
+            profile_filter += " AND (r.context_size IS NULL OR r.context_size >= ?)"
+            profile_params.append(query.min_context)
+        sql = (
+            "SELECT c.*, "
+            f"(SELECT MIN(r.estimated_vram_mb) FROM resource_profiles r WHERE {profile_filter} "
+            "AND r.measured=0) AS min_estimated_vram_mb, "
+            f"(SELECT MIN(r.estimated_vram_mb) FROM resource_profiles r WHERE {profile_filter} "
+            "AND r.measured=1) AS min_measured_vram_mb "
+            "FROM capabilities c WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY c.model_id"
+        )
+        with self._connect() as connection:
+            rows = connection.execute(
+                sql,
+                profile_params + profile_params + params,
+            ).fetchall()
+            results: list[dict[str, Any]] = []
+            for row in rows:
+                item = dict(row)
+                item["modalities"] = json.loads(item.pop("modalities_json"))
+                item["available_quants"] = json.loads(item.pop("available_quants_json"))
+                item["tool_calling"] = bool(item["tool_calling"])
+                item["structured_output"] = bool(item["structured_output"])
+                item["embeddings"] = bool(item["embeddings"])
+
+                artifact_rows = connection.execute(
+                    """
+                    SELECT a.artifact_id, a.filename, a.role, a.quant_type, a.sha256,
+                           a.size_bytes, e.eval_id, e.ppl, e.mean_kld,
+                           e.same_top_p_pct, e.status AS eval_status,
+                           e.protocol_json, e.created_at AS eval_created_at
+                    FROM artifacts a
+                    JOIN builds b ON b.build_id=a.build_id
+                    LEFT JOIN evaluations e ON e.artifact_id=a.artifact_id
+                    WHERE b.model_id=?
+                    ORDER BY a.filename, e.created_at DESC
+                    """,
+                    (item["model_id"],),
+                ).fetchall()
+                matching_artifacts: list[dict[str, Any]] = []
+                for artifact_row in artifact_rows:
+                    artifact = dict(artifact_row)
+                    if query.quant_types and artifact["quant_type"] not in query.quant_types:
+                        continue
+                    if query.max_vram_mb is not None:
+                        resource_clauses = [
+                            "model_id=?",
+                            "quant_type=?",
+                            "estimated_vram_mb<=?",
+                            "(context_size IS NULL OR context_size >= COALESCE(?, 1))",
+                        ]
+                        resource_params: list[Any] = [
+                            item["model_id"],
+                            artifact["quant_type"],
+                            query.max_vram_mb,
+                            query.min_context,
+                        ]
+                        if query.measured_vram_only:
+                            resource_clauses.append("measured=1")
+                        profile = connection.execute(
+                            "SELECT 1 FROM resource_profiles WHERE "
+                            + " AND ".join(resource_clauses)
+                            + " LIMIT 1",
+                            resource_params,
+                        ).fetchone()
+                        if profile is None:
+                            continue
+                    if query.max_mean_kld is not None and (
+                        artifact["mean_kld"] is None
+                        or artifact["mean_kld"] > query.max_mean_kld
+                    ):
+                        continue
+                    if query.min_same_top_p_pct is not None and (
+                        artifact["same_top_p_pct"] is None
+                        or artifact["same_top_p_pct"] < query.min_same_top_p_pct
+                    ):
+                        continue
+                    protocol_json = artifact.pop("protocol_json")
+                    protocol = json.loads(protocol_json) if protocol_json is not None else None
+                    if query.eval_file_sha256 is not None and (
+                        protocol is None
+                        or protocol.get("eval_file_sha256") != query.eval_file_sha256
+                    ):
+                        continue
+                    if query.baseline_sha256 is not None and (
+                        protocol is None
+                        or protocol.get("base_gguf_sha256") != query.baseline_sha256
+                    ):
+                        continue
+                    if query.eval_context_size is not None and (
+                        protocol is None
+                        or protocol.get("context_size") != query.eval_context_size
+                    ):
+                        continue
+                    if query.evaluation_status is not None and (
+                        artifact["eval_status"] != query.evaluation_status
+                    ):
+                        continue
+                    artifact["protocol"] = protocol
+                    matching_artifacts.append(artifact)
+                item["matching_artifacts"] = matching_artifacts
+                results.append(item)
+        return results

@@ -1,14 +1,17 @@
+import hashlib
 import json
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
+from gguf_mlops_factory.adapters.telemetry import SystemTelemetryAdapter
 from gguf_mlops_factory.core.config import settings
-from gguf_mlops_factory.core.exceptions import PipelineError
+from gguf_mlops_factory.core.exceptions import AdapterError, PipelineError
 from gguf_mlops_factory.core.interfaces import BenchmarkEntry
 from gguf_mlops_factory.core.logging import logger
 from gguf_mlops_factory.evolution.distiller import distill_lesson_to_agents
+from gguf_mlops_factory.registry import RegistryStore
 
 
 def _load_history(history_path: Path) -> list[BenchmarkEntry]:
@@ -119,5 +122,34 @@ def run_empirical_benchmark(
     _check_regression_and_distill(history=history, new_entries=new_entries)
     history.extend(new_entries)
     history_path.write_text(json.dumps(history, indent=2), encoding="utf-8")
+
+    digest = hashlib.sha256()
+    with model_gguf.open("rb") as artifact_file:
+        for chunk in iter(lambda: artifact_file.read(65536), b""):
+            digest.update(chunk)
+    registry = RegistryStore(settings.data_dir / "registry.sqlite3")
+    artifact_id = registry.find_artifact_id_by_sha256(digest.hexdigest())
+    gpu_name: str | None = None
+    driver_version: str | None = None
+    try:
+        gpu_metrics = SystemTelemetryAdapter().get_gpu_info()
+        gpu_name = gpu_metrics["name"]
+        driver_version = gpu_metrics["driver_version"]
+    except (AdapterError, IndexError, ValueError):
+        logger.warning("benchmark_gpu_telemetry_unavailable")
+    llama_cpp_commit = adapter.get_repo_commit()
+    if artifact_id is not None:
+        for entry in new_entries:
+            registry.add_benchmark(
+                artifact_id=artifact_id,
+                depth=entry["depth"],
+                pp_tok_s=entry["pp_tok_s"],
+                tg_tok_s=entry["tg_tok_s"],
+                gpu_name=gpu_name,
+                driver_version=driver_version,
+                llama_cpp_commit=llama_cpp_commit,
+                created_at=timestamp,
+            )
+
     logger.info("benchmark_recorded", model=model_name, entries=len(new_entries))
     return new_entries
