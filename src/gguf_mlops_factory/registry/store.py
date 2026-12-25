@@ -127,12 +127,34 @@ class RegistryStore:
                     CREATE INDEX idx_evaluations_quality ON evaluations(mean_kld, same_top_p_pct);
                     CREATE INDEX idx_resources_vram ON resource_profiles(estimated_vram_mb);
                     CREATE INDEX idx_benchmarks_artifact ON benchmarks(artifact_id, depth);
+                    CREATE UNIQUE INDEX idx_benchmarks_dedupe
+                        ON benchmarks(artifact_id, depth, pp_tok_s, tg_tok_s, created_at);
                     PRAGMA user_version = 1;
                     """
                 )
 
     def register_manifest(self, manifest: ArtifactManifest) -> None:
         with self._connect() as connection:
+            existing_build = connection.execute(
+                "SELECT manifest_id FROM builds WHERE build_id=?",
+                (manifest.build_id,),
+            ).fetchone()
+            if existing_build is not None and existing_build["manifest_id"] != manifest.manifest_id:
+                raise ValueError(
+                    f"Build '{manifest.build_id}' is already bound to another immutable manifest."
+                )
+            for item in manifest.files:
+                existing_artifact = connection.execute(
+                    "SELECT sha256, build_id FROM artifacts WHERE artifact_id=?",
+                    (item.artifact_id,),
+                ).fetchone()
+                if existing_artifact is not None and (
+                    existing_artifact["sha256"] != item.sha256
+                    or existing_artifact["build_id"] != manifest.build_id
+                ):
+                    raise ValueError(
+                        f"Artifact ID '{item.artifact_id}' is already bound to different content."
+                    )
             connection.execute(
                 """
                 INSERT INTO models(model_id, architecture)
@@ -337,6 +359,7 @@ class RegistryStore:
                     artifact_id, depth, pp_tok_s, tg_tok_s, gpu_name,
                     driver_version, llama_cpp_commit, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP))
+                ON CONFLICT DO NOTHING
                 """,
                 (
                     artifact_id,
