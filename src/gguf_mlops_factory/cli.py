@@ -423,6 +423,10 @@ def cmd_registry_search(
     modality: Annotated[list[str] | None, typer.Option("--modality", help="Required modality; repeatable.")] = None,
     min_context: Annotated[int | None, typer.Option("--min-context", min=1)] = None,
     max_vram_mb: Annotated[int | None, typer.Option("--max-vram-mb", min=1)] = None,
+    measured_vram_only: Annotated[
+        bool,
+        typer.Option("--measured-vram-only", help="Only match measured resource profiles."),
+    ] = False,
     quant: Annotated[list[str] | None, typer.Option("--quant", help="Required quantization; repeatable.")] = None,
     max_mean_kld: Annotated[float | None, typer.Option("--max-mean-kld", min=0)] = None,
     min_top_p: Annotated[float | None, typer.Option("--min-top-p", min=0, max=100)] = None,
@@ -434,6 +438,7 @@ def cmd_registry_search(
         required_modalities=tuple(modality or ()),
         min_context=min_context,
         max_vram_mb=max_vram_mb,
+        measured_vram_only=measured_vram_only,
         quant_types=tuple(quant or ()),
         max_mean_kld=max_mean_kld,
         min_same_top_p_pct=min_top_p,
@@ -443,7 +448,16 @@ def cmd_registry_search(
     )
     results = ModelCapabilityCatalog(_registry_store()).search(query)
     table = Table(title="Model Capability Catalog")
-    for column in ("model_id", "architecture", "modalities", "max_context", "available_quants", "min_estimated_vram_mb", "validation_status"):
+    for column in (
+        "model_id",
+        "architecture",
+        "modalities",
+        "max_context",
+        "available_quants",
+        "min_estimated_vram_mb",
+        "min_measured_vram_mb",
+        "validation_status",
+    ):
         table.add_column(column)
     for item in results:
         table.add_row(
@@ -453,6 +467,7 @@ def cmd_registry_search(
             str(item["max_context"]),
             json.dumps(item["available_quants"]),
             str(item["min_estimated_vram_mb"] or "unknown"),
+            str(item["min_measured_vram_mb"] or "unknown"),
             str(item["validation_status"]),
         )
     console.print(table)
