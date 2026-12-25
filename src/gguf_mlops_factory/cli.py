@@ -385,11 +385,18 @@ def cmd_registry_add_capability(
     model_id: Annotated[str, typer.Option("--model-id", help="Canonical model identifier.")],
     architecture: Annotated[str, typer.Option("--architecture", help="Model architecture.")],
     max_context: Annotated[int, typer.Option("--max-context", min=1)],
-    modalities: Annotated[str, typer.Option("--modalities", help="Comma-separated: text,image,audio,video.")] = "text",
-    quants: Annotated[str, typer.Option("--quants", help="Comma-separated available quant types.")] = "",
+    modalities: Annotated[
+        str,
+        typer.Option("--modalities", help="Comma-separated: text,image,audio,video."),
+    ] = "text",
+    quants: Annotated[
+        str, typer.Option("--quants", help="Comma-separated available quant types.")
+    ] = "",
     vram: Annotated[str, typer.Option("--vram", help="Comma-separated QUANT=MB estimates.")] = "",
     tool_calling: Annotated[bool, typer.Option("--tool-calling/--no-tool-calling")] = False,
-    structured_output: Annotated[bool, typer.Option("--structured-output/--no-structured-output")] = False,
+    structured_output: Annotated[
+        bool, typer.Option("--structured-output/--no-structured-output")
+    ] = False,
     embeddings: Annotated[bool, typer.Option("--embeddings/--no-embeddings")] = False,
 ) -> None:
     try:
@@ -449,14 +456,20 @@ def cmd_registry_add_resource_profile(
 
 @registry_app.command("search")
 def cmd_registry_search(
-    modality: Annotated[list[str] | None, typer.Option("--modality", help="Required modality; repeatable.")] = None,
+    modality: Annotated[
+        list[str] | None,
+        typer.Option("--modality", help="Required modality; repeatable."),
+    ] = None,
     min_context: Annotated[int | None, typer.Option("--min-context", min=1)] = None,
     max_vram_mb: Annotated[int | None, typer.Option("--max-vram-mb", min=1)] = None,
     measured_vram_only: Annotated[
         bool,
         typer.Option("--measured-vram-only", help="Only match measured resource profiles."),
     ] = False,
-    quant: Annotated[list[str] | None, typer.Option("--quant", help="Required quantization; repeatable.")] = None,
+    quant: Annotated[
+        list[str] | None,
+        typer.Option("--quant", help="Required quantization; repeatable."),
+    ] = None,
     max_mean_kld: Annotated[float | None, typer.Option("--max-mean-kld", min=0)] = None,
     min_top_p: Annotated[float | None, typer.Option("--min-top-p", min=0, max=100)] = None,
     eval_file_sha256: Annotated[str | None, typer.Option("--eval-file-sha256")] = None,
@@ -524,7 +537,10 @@ def cmd_registry_search(
 def cmd_registry_migrate_history(
     evals_dir: Annotated[
         Path,
-        typer.Option("--evals-dir", help="Directory containing legacy quality.json and benchmarks.json."),
+        typer.Option(
+            "--evals-dir",
+            help="Directory containing legacy quality.json and benchmarks.json.",
+        ),
     ] = settings.evals_dir,
 ) -> None:
     try:
