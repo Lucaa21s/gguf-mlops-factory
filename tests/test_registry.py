@@ -39,7 +39,7 @@ def _manifest() -> ArtifactManifest:
         ),
         files=(
             ArtifactFileRecord(
-                artifact_id="org/model:artifact-abc",
+                artifact_id="build-abc:org/model:artifact-abc",
                 filename="model-Q4_K_M.gguf",
                 role="weights",
                 quant_type="Q4_K_M",
@@ -115,7 +115,7 @@ def test_quality_and_quant_filters_must_match_same_artifact(
     )
     store.add_evaluation(
         eval_id="eval-abc",
-        artifact_id="org/model:artifact-abc",
+        artifact_id="build-abc:org/model:artifact-abc",
         eval_fingerprint="fingerprint-abc",
         ppl=5.2,
         mean_kld=0.03,
