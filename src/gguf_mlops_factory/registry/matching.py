@@ -166,8 +166,7 @@ def match_model(
             if not declared:
                 return None
         eligible = _eligible_profiles(profiles, query, None)
-        if query.quant_types:
-            eligible = [p for p in eligible if p["quant_type"] in declared]
+        eligible = [p for p in eligible if p["quant_type"] in declared]
         qualifying = [p for p in eligible if _resource_matches(p, query)]
         if needs_resource and not qualifying:
             return None

@@ -239,6 +239,31 @@ def test_legacy_declaration_measured_only_does_not_assume_context(store: Registr
     ) == []
 
 
+def test_declaration_ignores_undeclared_resource_profiles(store: RegistryStore) -> None:
+    store.upsert_capability(_capability(available_quants=["Q4_K_M"]))
+    store.add_resource_profile("org/model", "Q8_0", 1000, measured=True)
+    assert store.query_capabilities(RegistryQuery(max_vram_mb=2000)) == []
+    assert store.query_capabilities(RegistryQuery(measured_vram_only=True)) == []
+
+    store.add_resource_profile("org/model", "Q4_K_M", 5000, measured=True)
+    for query in (
+        RegistryQuery(),
+        RegistryQuery(measured_vram_only=True),
+        RegistryQuery(quant_types=("Q4_K_M",), measured_vram_only=True),
+    ):
+        result = store.query_capabilities(query)[0]
+        assert result["matching_quants"] == ["Q4_K_M"]
+        assert [p["quant_type"] for p in result["matching_resource_profiles"]] == ["Q4_K_M"]
+        assert result["min_measured_vram_mb"] == 5000
+
+    store.upsert_capability(_capability(available_quants=[]))
+    assert store.query_capabilities(RegistryQuery(measured_vram_only=True)) == []
+    result = store.query_capabilities(RegistryQuery())[0]
+    assert result["matching_quants"] == []
+    assert result["matching_resource_profiles"] == []
+    assert result["min_measured_vram_mb"] is None
+
+
 def test_quality_filters_do_not_mix_multiple_evaluations(store: RegistryStore) -> None:
     store.register_manifest(_manifest())
     store.upsert_capability(_capability())
