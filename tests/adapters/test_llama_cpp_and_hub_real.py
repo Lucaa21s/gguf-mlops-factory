@@ -177,9 +177,15 @@ def test_compute_imatrix_dkl_probe_flags(
         out_imatrix=tmp_path / "out.imatrix",
         dkl_probe=True,
         probe_chunks=3,
+        ctx_size=1024,
+        n_gpu_layers=99,
+        cpu_threads=7,
     )
 
     called_cmd: list[str] = mock_run.call_args.args[0]
+    assert called_cmd[called_cmd.index("-c") + 1] == "1024"
+    assert called_cmd[called_cmd.index("-ngl") + 1] == "99"
+    assert called_cmd[called_cmd.index("-t") + 1] == "7"
     assert "--dkl-probe" in called_cmd
     assert called_cmd[called_cmd.index("--probe-chunks") + 1] == "3"
 

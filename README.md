@@ -120,6 +120,35 @@ legados de outras revisões. O bundle final permanece em `outputs/<slug>-release
 Por enquanto, use slugs diferentes para publicar builds distintos, pois a publicação
 versionada por build ainda não está implementada.
 
+#### Identidade da calibração e imatrix
+
+Quando `imatrix` está habilitada, o pipeline captura o corpus antes de calcular o
+fingerprint. O SHA-256, o tamanho, a origem (externa ou sintética) e a receita
+efetiva da imatrix são registrados no estado da execução e em `MANIFEST.json`.
+O corpus externo UTF-8 mantém seus bytes originais, inclusive as quebras de linha;
+o corpus sintético é gravado diretamente em UTF-8. A decisão adaptativa de
+contexto e camadas na GPU é tomada uma única vez por execução:
+
+| VRAM livre | Contexto | Camadas solicitadas na GPU |
+|---|---:|---:|
+| >= 10000 MiB | 1024 | 99 |
+| 6000–9999 MiB | 512 | 64 |
+| < 6000 MiB | 256 | 32 |
+
+A receita também registra threads, formato de saída, opções de parsing, probe e
+chunks. Variações de VRAM dentro da mesma faixa não invalidam o cache; mudanças
+de receita ou conteúdo geram outro fingerprint. O corpus materializado e a
+imatrix são verificados antes da publicação. Arquivos corrompidos em uma
+retomada invalidam as etapas dependentes, e novas tentativas de imatrix usam
+diretórios separados. Execuções antigas com imatrix são invalidadas uma vez
+pela nova versão do fingerprint; execuções sem imatrix mantêm a identidade
+anterior.
+
+A receita registra os argumentos solicitados ao llama.cpp, não o offload real,
+nem comprova a representatividade estatística ou a reprodutibilidade bit a bit
+da calibração. A integridade de todos os arquivos upstream e o bloqueio entre
+processos continuam sendo etapas separadas.
+
 ### 6. Serving Inteligente em Modo Roteador (`serve`) — Papel 5
 Inicia o `llama-server.exe` em modo roteador com carregamento sob demanda (`--models-autoload`), despejo LRU por margem de VRAM (`--models-memory-margin 512`), porta automática (`--port 0`), contexto nativo (`-c 0`) protegido por auto-fit (`-fit on --fit-target 512 --fit-ctx 4096`), Flash Attention (`-fa on`), KV cache `q8_0` (`-ctk q8_0 -ctv q8_0`), slots unificados (`-np -1`), especulação `ngram-mod` e cache persistente em disco (`-cdisk data/prompt-cache --cache-disk-max-size 4096`):
 ```powershell

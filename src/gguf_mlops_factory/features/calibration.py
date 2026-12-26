@@ -1,12 +1,14 @@
+import hashlib
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.fs import (
-    atomic_write_text,
+    atomic_write_bytes,
     validate_contained_file,
     validate_slug,
 )
@@ -109,15 +111,26 @@ def _extract_model_specs(
     return blocks
 
 
-def build_calibration_corpus(
+@dataclass(frozen=True)
+class PreparedCalibrationCorpus:
+    """A captured corpus whose exact bytes will be passed to llama-imatrix."""
+
+    content: bytes
+    source: Literal["external", "synthetic"]
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.content).hexdigest()
+
+
+def prepare_calibration_corpus(
     model_dir: Path,
     model_slug: str = "default",
     extra_blocks: list[str] | None = None,
     min_chars: int = 24576,
     external_corpus_path: Path | None = None,
-    *,
-    workspace_dir: Path | None = None,
-) -> Path:
+) -> PreparedCalibrationCorpus:
+    """Render or capture calibration bytes before assigning a run fingerprint."""
     try:
         model_slug = validate_slug(model_slug, label="model_slug")
     except ValueError as exc:
@@ -126,14 +139,6 @@ def build_calibration_corpus(
     if not model_dir.exists() or not model_dir.is_dir():
         raise PipelineError(f"Model directory not found for calibration: {model_dir}")
 
-    cal_dir = (
-        workspace_dir / "calibration"
-        if workspace_dir is not None
-        else settings.data_dir / "calibration"
-    )
-    cal_dir.mkdir(parents=True, exist_ok=True)
-    corpus_path = cal_dir / f"{model_slug}_calibration.txt"
-
     if external_corpus_path is not None:
         try:
             validated_corpus = validate_contained_file(
@@ -141,22 +146,12 @@ def build_calibration_corpus(
                 allowed_roots=(settings.data_dir, settings.GGUF_FACTORY_ROOT),
                 label="external_corpus_path",
             )
-        except ValueError as exc:
-            raise PipelineError(str(exc)) from exc
-        external_text = validated_corpus.read_text(encoding="utf-8")
-        if not external_text.strip():
-            raise PipelineError(
-                f"External calibration corpus is empty: {validated_corpus}"
-            )
-        atomic_write_text(corpus_path, external_text)
-        logger.info(
-            "calibration_corpus_external",
-            source=str(external_corpus_path),
-            corpus_path=str(corpus_path),
-            model_slug=model_slug,
-            bytes_written=corpus_path.stat().st_size,
-        )
-        return corpus_path
+            content = validated_corpus.read_bytes()
+            if not content.decode("utf-8").strip():
+                raise PipelineError(f"External calibration corpus is empty: {validated_corpus}")
+        except (ValueError, OSError) as exc:
+            raise PipelineError(f"Could not read external calibration corpus: {exc}") from exc
+        return PreparedCalibrationCorpus(content=content, source="external")
 
     logger.warning(
         "calibration_corpus_synthetic_fallback",
@@ -282,16 +277,56 @@ def build_calibration_corpus(
         cycle += 1
 
     corpus_text = "\n\n---\n\n".join(expanded) + "\n"
-    atomic_write_text(corpus_path, corpus_text)
-
     logger.info(
-        "calibration_corpus_built",
-        corpus_path=str(corpus_path),
+        "calibration_corpus_prepared",
         model_slug=model_slug,
         architecture=arch_name,
         chat_start_tag=start_tag,
         chat_end_tag=end_tag,
         block_count=len(expanded),
-        bytes_written=corpus_path.stat().st_size,
+    )
+    return PreparedCalibrationCorpus(content=corpus_text.encode("utf-8"), source="synthetic")
+
+
+def materialize_calibration_corpus(
+    corpus: PreparedCalibrationCorpus, model_slug: str, *, workspace_dir: Path | None = None
+) -> Path:
+    """Write the exact captured corpus bytes to the calibration directory."""
+    try:
+        model_slug = validate_slug(model_slug, label="model_slug")
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
+    cal_dir = (
+        workspace_dir / "calibration"
+        if workspace_dir is not None
+        else settings.data_dir / "calibration"
+    )
+    corpus_path = cal_dir / f"{model_slug}_calibration.txt"
+    try:
+        atomic_write_bytes(corpus_path, corpus.content)
+    except OSError as exc:
+        raise PipelineError(f"Could not write calibration corpus: {exc}") from exc
+    logger.info(
+        "calibration_corpus_built",
+        corpus_path=str(corpus_path),
+        model_slug=model_slug,
+        source=corpus.source,
+        sha256=corpus.sha256,
+        bytes_written=len(corpus.content),
     )
     return corpus_path
+
+
+def build_calibration_corpus(
+    model_dir: Path,
+    model_slug: str = "default",
+    extra_blocks: list[str] | None = None,
+    min_chars: int = 24576,
+    external_corpus_path: Path | None = None,
+    *,
+    workspace_dir: Path | None = None,
+) -> Path:
+    corpus = prepare_calibration_corpus(
+        model_dir, model_slug, extra_blocks, min_chars, external_corpus_path
+    )
+    return materialize_calibration_corpus(corpus, model_slug, workspace_dir=workspace_dir)

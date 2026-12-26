@@ -48,6 +48,34 @@ class ToolchainBuildIdentity(BaseModel):
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+class ImatrixRecipe(BaseModel):
+    """Effective arguments selected for one importance matrix calculation."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ctx_size: int = Field(gt=0)
+    n_gpu_layers: int = Field(ge=0)
+    cpu_threads: int
+    dkl_probe: bool = False
+    probe_chunks: int | None = None
+    parse_special: bool = True
+    output_format: str = "gguf"
+    no_ppl: bool = False
+    chunks: int | None = None
+
+
+class CalibrationIdentity(BaseModel):
+    """Exact corpus content and imatrix recipe bound to a pipeline run."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: Literal[1] = 1
+    corpus_source: Literal["external", "synthetic"]
+    corpus_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    corpus_size_bytes: int = Field(gt=0)
+    imatrix_recipe: ImatrixRecipe
+
+
 class ToolchainVersions(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -94,6 +122,7 @@ class ArtifactManifest(BaseModel):
     parent_artifacts: tuple[ParentArtifactRef, ...] = ()
     toolchain_versions: ToolchainVersions
     validation_status: ValidationStatus = "unvalidated"
+    calibration: CalibrationIdentity | None = None
     files: tuple[ArtifactFileRecord, ...] = ()
 
 
