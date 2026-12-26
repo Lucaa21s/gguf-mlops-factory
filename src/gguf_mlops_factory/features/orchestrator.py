@@ -411,6 +411,13 @@ class PipelineOrchestrator:
             upstream_snapshot=upstream_snapshot,
         ) != fingerprint:
             raise PipelineError("Pipeline inputs changed during the run.")
+        if _restore_stage_file(state, "base_gguf", workspace) is None:
+            raise PipelineError("Base GGUF changed during the pipeline run.")
+        expected_hashes: dict[str, str] = {}
+        for quant_type, artifact in zip(targets, quantized_files, strict=True):
+            expected_hashes[artifact.name] = state[f"quantized_{quant_type}_sha256"]
+        if mmproj_gguf is not None:
+            expected_hashes[mmproj_gguf.name] = state["mmproj_gguf_sha256"]
         parents = [
             ParentArtifactRef(
                 role="base_gguf", filename=base_gguf.name, sha256=state["base_gguf_sha256"]
@@ -438,6 +445,7 @@ class PipelineOrchestrator:
             toolchain_build=toolchain_build,
             calibration=calibration,
             upstream_snapshot=upstream_snapshot,
+            expected_file_hashes=expected_hashes,
         )
         state["bundle_dir"] = str(bundle_dir)
         self._save_state(state)

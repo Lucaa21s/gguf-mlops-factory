@@ -139,8 +139,8 @@ def run_empirical_benchmark(
     atomic_write_json(history_path, history)
 
     registry = RegistryStore(settings.data_dir / "registry.sqlite3")
-    artifact_id = registry.find_artifact_id_by_sha256(
-        compute_file_sha256(model_gguf, chunk_size=65536)
+    artifact_id = registry.resolve_artifact_id(
+        model_gguf, compute_file_sha256(model_gguf, chunk_size=65536)
     )
     gpu_name: str | None = None
     driver_version: str | None = None

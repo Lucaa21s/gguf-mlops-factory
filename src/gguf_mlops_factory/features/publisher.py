@@ -3,8 +3,7 @@ import json
 import os
 import shutil
 import sys
-import uuid
-from datetime import UTC, datetime
+import tempfile
 from pathlib import Path
 
 from gguf_mlops_factory.adapters.hf_hub import HfHubAdapter
@@ -19,15 +18,16 @@ from gguf_mlops_factory.core.contracts import (
     ToolchainVersions,
     UpstreamSnapshotIdentity,
     ValidationStatus,
+    validate_release_filename,
 )
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.fs import (
-    atomic_write_json,
-    atomic_write_text,
+    atomic_write_bytes,
     compute_file_sha256,
     validate_slug,
 )
 from gguf_mlops_factory.core.logging import logger
+from gguf_mlops_factory.core.release import release_checksums, verify_release_bundle
 from gguf_mlops_factory.registry import RegistryStore
 
 
@@ -42,64 +42,45 @@ def _infer_role_and_quant(filename: str) -> tuple[ArtifactRole, str | None]:
     return "weights", quant
 
 
-def _materialize_artifact(
-    src_path: Path,
-    dest_path: Path,
-    src_sha256: str,
-    hub: HfHubAdapter,
-) -> str:
-    """Place artifact atomically using hardlink with cross-volume copy fallback.
-
-    Refuses to silently overwrite an existing file with a different SHA-256.
-    """
-    if src_path.resolve() == dest_path.resolve():
-        return "existing"
-
-    if dest_path.exists():
-        existing_sha = hub.compute_sha256(dest_path)
-        if existing_sha == src_sha256:
-            return "existing"
-        raise PipelineError(
-            f"Refusing to overwrite immutable artifact '{dest_path}' with different content "
-            f"(existing={existing_sha[:12]}, new={src_sha256[:12]})."
-        )
-
-    try:
-        os.link(src_path, dest_path)
-        return "hardlink"
-    except OSError:
-        tmp_path = dest_path.with_name(f".{dest_path.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            shutil.copy2(src_path, tmp_path)
-            os.replace(tmp_path, dest_path)
-        except OSError as exc:
-            tmp_path.unlink(missing_ok=True)
-            raise PipelineError(f"Failed to materialize artifact '{dest_path}': {exc}") from exc
-        return "copy"
+def _prepare_directory(path: Path) -> None:
+    if path.is_symlink() or path.is_junction():
+        raise PipelineError(f"Linked release directory is not allowed: {path}")
+    path.mkdir(parents=True, exist_ok=True)
 
 
-def _compute_build_params_hash(
-    model_id: str,
-    model_revision: str,
-    run_fingerprint: str,
-    file_hashes: dict[str, str],
-    toolchain_build_id: str | None = None,
-    calibration: CalibrationIdentity | None = None,
-    upstream_snapshot_id: str | None = None,
-) -> str:
-    payload = json.dumps(
-        {
-            "model_id": model_id,
-            "model_revision": model_revision,
-            "run_fingerprint": run_fingerprint,
-            "files": dict(sorted(file_hashes.items())),
-            **({"llama_cpp_build_id": toolchain_build_id} if toolchain_build_id else {}),
-            **({"calibration": calibration.model_dump(mode="json")} if calibration else {}),
-            **({"upstream_snapshot_id": upstream_snapshot_id} if upstream_snapshot_id else {}),
-        },
-        sort_keys=True,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+def _promote_bundle(
+    bundle_dir: Path, manifest: ArtifactManifest, sources: dict[str, Path]
+) -> ArtifactManifest:
+    """Stage outside the delivery directory and atomically promote a verified bundle."""
+    if not bundle_dir.exists() and not bundle_dir.is_symlink():
+        staging_root = settings.data_dir / "release-staging"
+        _prepare_directory(staging_root)
+        with tempfile.TemporaryDirectory(prefix="release-", dir=staging_root) as temporary:
+            staging = Path(temporary)
+            try:
+                for filename, source in sources.items():
+                    shutil.copyfile(source, staging / filename)
+                atomic_write_bytes(
+                    staging / "MANIFEST.json", manifest.model_dump_json(indent=2).encode("utf-8")
+                )
+                atomic_write_bytes(
+                    staging / "SHA256SUMS.json",
+                    json.dumps(release_checksums(manifest), indent=2).encode("utf-8"),
+                )
+                verify_release_bundle(staging)
+                if not bundle_dir.exists() and not bundle_dir.is_symlink():
+                    try:
+                        os.rename(staging, bundle_dir)
+                    except OSError:
+                        if not bundle_dir.exists():
+                            raise
+            except OSError as exc:
+                raise PipelineError(f"Release staging or promotion failed: {exc}") from exc
+
+    existing = verify_release_bundle(bundle_dir)
+    if existing.build_id != manifest.build_id:
+        raise PipelineError("Existing release does not match the requested immutable build.")
+    return existing
 
 
 def package_and_publish(
@@ -118,6 +99,7 @@ def package_and_publish(
     toolchain_build: ToolchainBuildIdentity | None = None,
     calibration: CalibrationIdentity | None = None,
     upstream_snapshot: UpstreamSnapshotIdentity | None = None,
+    expected_file_hashes: dict[str, str] | None = None,
 ) -> Path:
     try:
         model_slug = validate_slug(model_slug, label="model_slug")
@@ -147,82 +129,56 @@ def package_and_publish(
             raise PipelineError("Toolchain build identity does not specify CUDA architectures.")
         cuda_arch = recorded_arch
 
-    bundle_dir = settings.outputs_dir / f"{model_slug}-release"
-    bundle_dir.mkdir(parents=True, exist_ok=True)
-
-    hub = HfHubAdapter()
-    checksums: dict[str, dict[str, str | int]] = {}
+    sources: dict[str, Path] = {}
     file_records: list[ArtifactFileRecord] = []
-    file_hashes: dict[str, str] = {}
-
     all_files = list(artifacts)
-    if mmproj_gguf is not None and mmproj_gguf.exists():
+    if mmproj_gguf is not None:
         all_files.append(mmproj_gguf)
-
-    for src_path in all_files:
-        if not src_path.exists():
-            raise PipelineError(f"Expected artifact does not exist: {src_path}")
-
-        src_sha256 = hub.compute_sha256(src_path)
-        dest_path = bundle_dir / src_path.name
-        delivery_mode = _materialize_artifact(
-            src_path=src_path,
-            dest_path=dest_path,
-            src_sha256=src_sha256,
-            hub=hub,
-        )
-
-        # Verify integrity when copied; hardlink/existing refer to identical content
-        final_sha256 = (
-            compute_file_sha256(dest_path) if delivery_mode == "copy" else src_sha256
-        )
-        if final_sha256 != src_sha256:
-            raise PipelineError(
-                f"SHA-256 mismatch after materializing '{dest_path}': "
-                f"expected {src_sha256}, got {final_sha256}."
+    try:
+        folded: set[str] = set()
+        for src_path in sorted(all_files, key=lambda path: path.name):
+            validate_release_filename(src_path.name)
+            if src_path.name.casefold() in folded:
+                raise ValueError(f"Duplicate release filename: {src_path.name}")
+            folded.add(src_path.name.casefold())
+            if src_path.is_symlink() or src_path.is_junction() or not src_path.is_file():
+                raise ValueError(f"Expected regular artifact does not exist: {src_path}")
+            size = src_path.stat().st_size
+            if size <= 0:
+                raise ValueError(f"Release artifact must not be empty: {src_path}")
+            digest = compute_file_sha256(src_path)
+            if (
+                expected_file_hashes is not None
+                and expected_file_hashes.get(src_path.name) != digest
+            ):
+                raise ValueError(f"Artifact differs from verified pipeline state: {src_path.name}")
+            role, quant_type = _infer_role_and_quant(src_path.name)
+            artifact_key = hashlib.sha256(f"{src_path.name}:{digest}".encode()).hexdigest()
+            sources[src_path.name] = src_path
+            file_records.append(
+                ArtifactFileRecord(
+                    artifact_id=f"{model_slug}:{artifact_key}",
+                    filename=src_path.name,
+                    role=role,
+                    quant_type=quant_type,
+                    sha256=digest,
+                    size_bytes=size,
+                    delivery_mode="copy",
+                )
             )
-
-        size_bytes = dest_path.stat().st_size
-        role, quant_type = _infer_role_and_quant(dest_path.name)
-        checksums[dest_path.name] = {
-            "sha256": final_sha256,
-            "size_bytes": size_bytes,
-        }
-        file_hashes[dest_path.name] = final_sha256
-        file_records.append(
-            ArtifactFileRecord(
-                artifact_id=f"{model_slug}:{final_sha256[:12]}",
-                filename=dest_path.name,
-                role=role,
-                quant_type=quant_type,
-                sha256=final_sha256,
-                size_bytes=size_bytes,
-                delivery_mode=delivery_mode,  # type: ignore[arg-type]
-            )
-        )
-
-    model_id = repo_id or model_slug
-    params_hash = _compute_build_params_hash(
-        model_id=model_id,
-        model_revision=model_revision,
-        run_fingerprint=run_fingerprint,
-        file_hashes=file_hashes,
-        toolchain_build_id=toolchain_build.build_id if toolchain_build is not None else None,
-        calibration=calibration,
-        upstream_snapshot_id=upstream_snapshot.snapshot_id if upstream_snapshot else None,
-    )
-    build_id = (
-        f"build-{run_fingerprint}" if run_fingerprint != "unknown" else f"build-{params_hash[:12]}"
-    )
-    manifest_id = f"manifest-{params_hash}"
+        if expected_file_hashes is not None and set(expected_file_hashes) != set(sources):
+            raise ValueError("Release inventory differs from verified pipeline state.")
+    except (ValueError, OSError) as exc:
+        raise PipelineError(str(exc)) from exc
 
     manifest = ArtifactManifest(
-        manifest_id=manifest_id,
-        model_id=model_id,
+        manifest_id="pending",
+        model_id=repo_id or model_slug,
+        model_slug=model_slug,
         model_revision=model_revision,
-        build_id=build_id,
+        build_id="pending",
         run_fingerprint=run_fingerprint,
-        build_parameters_hash=params_hash,
+        build_parameters_hash="pending",
         parent_artifacts=tuple(parent_artifacts or ()),
         toolchain_versions=ToolchainVersions(
             llama_cpp_commit=llama_cpp_commit or "unknown",
@@ -238,36 +194,24 @@ def package_and_publish(
         files=tuple(file_records),
     )
 
-    manifest_path = bundle_dir / "MANIFEST.json"
-    if manifest_path.exists():
-        existing_raw = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if existing_raw.get("manifest_id") != manifest.manifest_id:
-            raise PipelineError(
-                f"Refusing to overwrite immutable MANIFEST.json in '{bundle_dir}' "
-                f"(existing={existing_raw.get('manifest_id')}, new={manifest.manifest_id})."
-            )
-    else:
-        atomic_write_text(manifest_path, manifest.model_dump_json(indent=2))
-
-    legacy_manifest = {
-        "model_slug": model_slug,
-        "generated_at": datetime.now(UTC).isoformat(),
-        "files": checksums,
-    }
-    legacy_path = bundle_dir / "SHA256SUMS.json"
-    atomic_write_json(legacy_path, legacy_manifest)
-
+    manifest = manifest.as_versioned()
+    release_root = settings.outputs_dir / f"{model_slug}-release"
+    _prepare_directory(release_root)
+    bundle_dir = release_root / manifest.build_id
+    manifest = _promote_bundle(bundle_dir, manifest, sources)
     RegistryStore(settings.data_dir / "registry.sqlite3").register_manifest(manifest)
 
     logger.info(
         "release_bundle_packaged",
         bundle_dir=str(bundle_dir),
-        file_count=len(checksums),
+        file_count=len(manifest.files),
         manifest_id=manifest.manifest_id,
     )
 
     if hf_repo_id:
-        repo_url = hub.upload_bundle(bundle_dir=bundle_dir, repo_id=hf_repo_id, private=private)
+        repo_url = HfHubAdapter().upload_bundle(
+            bundle_dir=bundle_dir, repo_id=hf_repo_id, private=private
+        )
         logger.info("release_bundle_published", repo_url=repo_url)
 
     return bundle_dir

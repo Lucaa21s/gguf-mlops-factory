@@ -620,9 +620,8 @@ def test_manifest_persists_calibration_identity(
     )
     assert manifest.calibration == identity
     changed = identity.model_copy(update={"corpus_sha256": "b" * 64})
-    with pytest.raises(PipelineError, match="immutable MANIFEST"):
-        package_and_publish("demo", [artifact], calibration=changed)
-    legacy = manifest.model_dump(exclude={"calibration"})
+    assert package_and_publish("demo", [artifact], calibration=changed) != bundle
+    legacy = manifest.model_dump(exclude={"calibration"}) | {"schema_version": "1.0"}
     assert ArtifactManifest.model_validate(legacy).calibration is None
 
 
@@ -706,6 +705,7 @@ def test_manifest_carries_verified_upstream_snapshot(
     assert manifest.upstream_snapshot == first
     assert manifest.upstream_snapshot_id == first.snapshot_id
     legacy = manifest.model_dump(exclude={"upstream_snapshot", "upstream_snapshot_id"})
+    legacy["schema_version"] = "1.0"
     assert ArtifactManifest.model_validate(legacy).upstream_snapshot is None
     tampered = manifest.model_dump()
     tampered["upstream_snapshot_id"] = "0" * 64
@@ -719,5 +719,4 @@ def test_manifest_carries_verified_upstream_snapshot(
     assert not (settings.outputs_dir / "mismatch-release").exists()
     (model_dir / "config.json").write_bytes(b"changed")
     second = _verified_fixture_snapshot(model_dir).identity
-    with pytest.raises(PipelineError, match="immutable MANIFEST"):
-        package_and_publish("demo", [artifact], upstream_snapshot=second)
+    assert package_and_publish("demo", [artifact], upstream_snapshot=second) != bundle
