@@ -50,15 +50,32 @@ uv run gguf-mlops-factory preflight
 ```
 *(Use `--no-enforce-ram-guard` se a RAM livre estiver abaixo de 8.0 GB.)*
 
-### 2. Compilação Nativa e Incremental do `llama.cpp` (`build-toolchain`) — Papel 1
+### 2. Compilação Nativa Verificada do `llama.cpp` (`build-toolchain`) — Papel 1
 Verifica todos os 5 binários essenciais (`llama-server.exe`, `llama-quantize.exe`, `llama-imatrix.exe`, `llama-perplexity.exe`, `llama-bench.exe`), valida `nvcc`/`cl.exe` no Windows e compila com `-DGGML_NATIVE=ON -DGGML_CUDA_FA_QUANTS=f16,q8_0,q4_0 -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_CURL=OFF`:
 ```powershell
 uv run gguf-mlops-factory build-toolchain
-uv run gguf-mlops-factory build-toolchain --update            # git pull --ff-only + build incremental
+uv run gguf-mlops-factory build-toolchain --update            # git pull --ff-only + recompilação limpa
 uv run gguf-mlops-factory build-toolchain --fa-all-quants     # FlashAttention para todos os tipos de KV
 uv run gguf-mlops-factory build-toolchain --fa-quants f16,q8_0,q4_0
 uv run gguf-mlops-factory build-toolchain --force             # rebuild completo do zero
 ```
+
+O build reutilizável precisa de um checkout Git limpo e de um registro
+`external/llama.cpp/build/.factory-toolchain.json`. O registro é emitido somente após
+compilação bem-sucedida, verificação do commit, leitura das opções efetivas do CMake e
+hash SHA-256 dos executáveis e bibliotecas compartilhadas encontrados no build.
+O manifesto de release produzido pelo pipeline inclui essa identidade e seu digest.
+
+Builds legados sem registro, corrompidos ou incompatíveis são recompilados **do zero**:
+o diretório gerado `external/llama.cpp/build/` é substituído, sem remover os modelos
+ou o checkout de origem. Se houver arquivos de origem modificados, a operação falha
+sem descartá-los. Sem opção explícita de FlashAttention, uma receita registrada é
+reutilizada; para voltar à receita padrão use `--fa-quants f16,q8_0,q4_0`.
+A opção `--pin-commit` aceita SHA completo ou prefixo hexadecimal conhecido localmente
+(7 a 40 caracteres); para buscar uma revisão ausente, informe o SHA completo.
+O valor `LLAMA_CPP_COMMIT` é respeitado quando não há pin explícito.
+O registro é uma verificação local de integridade, não uma assinatura externa ou
+garantia de compilação bit a bit em outras máquinas.
 
 ### 3. Execução Completa do Pipeline (`run`) — Papéis 2, 3 e 4
 Executa aquisição, conversão HF → GGUF (`ConversionOptions` com `--use-temp-file` padrão, suporte a `--fp8-as-q8`, `--fuse-qkv`, `--fuse-gate-up-exps`, `--target-model-dir`, `--sentence-transformers-dense-modules`, `--split-max-size`, `--metadata`, `--no-mtp`, `--no-ple`, `--remote` e `--dry-run`), calibração `imatrix` em formato GGUF (`.imatrix.gguf`, `--parse-special` ativo e suporte a `--dkl-probe` / `--probe-chunks` / `--in-file` / `--no-ppl`), quantização multi-bit (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ3_XXS`, `IQ3_XS`, `IQ3_M`, `IQ4_NL`, `IQ4_XS` via `QuantRecipe` com `--target-bpw`, `--target-size`, `--target-scoring`, `--tensor-type`, `--tensor-type-file`, `.bpw_state` e `--max-buffer-size 4096`) e empacotamento `SHA256SUMS.json`:

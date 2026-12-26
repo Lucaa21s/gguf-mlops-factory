@@ -8,7 +8,7 @@ from pathlib import Path
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
-from gguf_mlops_factory.core.contracts import ParentArtifactRef
+from gguf_mlops_factory.core.contracts import ParentArtifactRef, ToolchainBuildIdentity
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.fs import (
     atomic_write_json,
@@ -60,6 +60,7 @@ def compute_run_fingerprint(
     llama_cpp_commit: str | None,
     *,
     model_revision: str | None = None,
+    toolchain_build: ToolchainBuildIdentity | None = None,
 ) -> str:
     """Hash the canonical effective inputs for a pipeline run."""
     try:
@@ -71,8 +72,11 @@ def compute_run_fingerprint(
     except ValueError as exc:
         raise PipelineError(str(exc)) from exc
 
+    if toolchain_build is not None and toolchain_build.llama_cpp_commit != toolchain_sha:
+        raise PipelineError("Toolchain build identity does not match the llama.cpp revision.")
+
     payload = {
-        "fingerprint_version": 2,
+        "fingerprint_version": 3 if toolchain_build is not None else 2,
         "repo_id": config.repo_id,
         "model_slug": config.model_slug,
         "model_revision": source_sha,
@@ -87,6 +91,8 @@ def compute_run_fingerprint(
         "cuda_architectures": settings.CUDA_ARCHITECTURES,
         "cpu_threads": settings.CPU_THREADS,
     }
+    if toolchain_build is not None:
+        payload["llama_cpp_build_id"] = toolchain_build.build_id
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:32]
 
@@ -168,13 +174,13 @@ class PipelineOrchestrator:
         _check_cancelled(cancel_event, "conversion")
         adapter = LlamaCppAdapter()
         adapter.ensure_built(pin_commit=settings.LLAMA_CPP_COMMIT)
-        llama_commit = adapter.get_repo_commit()
-        if settings.LLAMA_CPP_COMMIT and not (
-            llama_commit and llama_commit.startswith(settings.LLAMA_CPP_COMMIT.lower())
-        ):
-            raise PipelineError("The checked-out llama.cpp revision does not match the pin.")
+        toolchain_build = adapter.get_build_identity()
+        llama_commit = toolchain_build.llama_cpp_commit
         fingerprint = compute_run_fingerprint(
-            self.config, llama_cpp_commit=llama_commit, model_revision=model_revision
+            self.config,
+            llama_cpp_commit=llama_commit,
+            model_revision=model_revision,
+            toolchain_build=toolchain_build,
         )
         workspace = settings.data_dir / "runs" / self.config.model_slug / fingerprint
 
@@ -192,7 +198,8 @@ class PipelineOrchestrator:
 
         state.update(
             run_fingerprint=fingerprint,
-            llama_cpp_commit=llama_commit or "",
+            llama_cpp_commit=llama_commit,
+            llama_cpp_build_id=toolchain_build.build_id,
             model_revision=model_revision,
             requested_model_revision=self.config.revision,
             model_dir=str(model_dir),
@@ -218,6 +225,7 @@ class PipelineOrchestrator:
                 model_slug=self.config.model_slug,
                 outtype=self.config.outtype,
                 workspace_dir=workspace,
+                toolchain=adapter,
             )
             base_gguf = artifacts.base_gguf
             mmproj_gguf = artifacts.mmproj_gguf
@@ -250,6 +258,7 @@ class PipelineOrchestrator:
                     calibration_file=corpus_path,
                     model_slug=self.config.model_slug,
                     workspace_dir=workspace,
+                    toolchain=adapter,
                 )
                 _record_stage_file(state, "imatrix_path", imatrix_path, workspace)
                 state.pop("quantized_count", None)
@@ -276,6 +285,7 @@ class PipelineOrchestrator:
                 quant_types=targets,
                 imatrix_path=imatrix_path,
                 workspace_dir=attempt_dir,
+                toolchain=adapter,
             )
             if len(quantized_files) != len(targets):
                 raise PipelineError("Quantization did not produce the requested artifact count.")
@@ -288,10 +298,13 @@ class PipelineOrchestrator:
 
         # Stage 7: Packaging & Publishing
         _check_cancelled(cancel_event, "packaging")
-        if adapter.get_repo_commit() != llama_commit:
-            raise PipelineError("llama.cpp revision changed during the pipeline run.")
+        if adapter.get_build_identity() != toolchain_build:
+            raise PipelineError("Native toolchain identity changed during the pipeline run.")
         if compute_run_fingerprint(
-            self.config, llama_cpp_commit=llama_commit, model_revision=model_revision
+            self.config,
+            llama_cpp_commit=llama_commit,
+            model_revision=model_revision,
+            toolchain_build=toolchain_build,
         ) != fingerprint:
             raise PipelineError("Pipeline inputs changed during the run.")
         parents = [
@@ -318,6 +331,7 @@ class PipelineOrchestrator:
             run_fingerprint=fingerprint,
             llama_cpp_commit=llama_commit,
             parent_artifacts=parents,
+            toolchain_build=toolchain_build,
         )
         state["bundle_dir"] = str(bundle_dir)
         self._save_state(state)
