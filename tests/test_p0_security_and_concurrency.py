@@ -250,7 +250,9 @@ def test_orchestrator_aborts_mid_run_on_cancel_event(
         return tmp_path / "model"
 
     monkeypatch.setattr("gguf_mlops_factory.features.orchestrator.run_preflight", fake_preflight)
-    monkeypatch.setattr("gguf_mlops_factory.features.orchestrator.acquire_model", fake_acquire)
+    monkeypatch.setattr(
+        "gguf_mlops_factory.features.orchestrator.acquire_verified_model", fake_acquire
+    )
 
     orchestrator = PipelineOrchestrator(PipelineConfig(repo_id="org/model", model_slug="demo"))
     with pytest.raises(InterruptedError, match="acquisition"):

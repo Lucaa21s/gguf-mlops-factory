@@ -1,13 +1,60 @@
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 ArtifactRole = Literal["weights", "mmproj", "imatrix"]
 ValidationStatus = Literal["unvalidated", "pass", "warn", "fail"]
 EvalStatus = Literal["pass", "warn", "fail", "unknown"]
+
+
+class UpstreamFileDigest(BaseModel):
+    """Verified local bytes and corresponding Hub evidence for one repository file."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    path: str
+    size_bytes: int = Field(ge=0)
+    sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    remote_digest_type: Literal["git-blob-sha1", "lfs-sha256"]
+    remote_digest: Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
+
+    @model_validator(mode="after")
+    def validate_remote_digest(self) -> Self:
+        if self.remote_digest_type == "lfs-sha256":
+            if self.remote_digest != self.sha256:
+                raise ValueError("LFS SHA-256 does not match the verified local SHA-256.")
+        elif len(self.remote_digest) != 40:
+            raise ValueError("Git blob SHA-1 must contain 40 hexadecimal characters.")
+        return self
+
+
+class UpstreamSnapshotIdentity(BaseModel):
+    """Content-addressed evidence for all files of one pinned Hugging Face snapshot."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: Literal[1] = 1
+    repo_id: str
+    revision: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+    files: tuple[UpstreamFileDigest, ...] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_file_inventory(self) -> Self:
+        if len({item.path.casefold() for item in self.files}) != len(self.files):
+            raise ValueError("Upstream snapshot contains duplicate or case-colliding file paths.")
+        return self
+
+    @property
+    def snapshot_id(self) -> str:
+        payload = self.model_dump(mode="json")
+        payload["files"] = [
+            item.model_dump(mode="json") for item in sorted(self.files, key=lambda x: x.path)
+        ]
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
 
 class NativeFileDigest(BaseModel):
@@ -123,7 +170,23 @@ class ArtifactManifest(BaseModel):
     toolchain_versions: ToolchainVersions
     validation_status: ValidationStatus = "unvalidated"
     calibration: CalibrationIdentity | None = None
+    upstream_snapshot_id: str | None = None
+    upstream_snapshot: UpstreamSnapshotIdentity | None = None
     files: tuple[ArtifactFileRecord, ...] = ()
+
+    @model_validator(mode="after")
+    def validate_upstream_identity(self) -> Self:
+        snapshot = self.upstream_snapshot
+        if snapshot is None:
+            if self.upstream_snapshot_id is not None:
+                raise ValueError("Upstream snapshot ID has no corresponding snapshot evidence.")
+        elif (
+            self.upstream_snapshot_id != snapshot.snapshot_id
+            or self.model_id != snapshot.repo_id
+            or self.model_revision != snapshot.revision
+        ):
+            raise ValueError("Upstream snapshot evidence does not match the artifact manifest.")
+        return self
 
 
 class ModelCapability(BaseModel):

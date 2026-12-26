@@ -7,11 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
+from gguf_mlops_factory.adapters.upstream_integrity import revalidate_snapshot
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.contracts import (
     CalibrationIdentity,
     ParentArtifactRef,
     ToolchainBuildIdentity,
+    UpstreamSnapshotIdentity,
 )
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.fs import (
@@ -23,7 +25,7 @@ from gguf_mlops_factory.core.fs import (
     validate_slug,
 )
 from gguf_mlops_factory.core.logging import logger
-from gguf_mlops_factory.features.acquisition import acquire_model, resolve_model_revision
+from gguf_mlops_factory.features.acquisition import acquire_verified_model, resolve_model_revision
 from gguf_mlops_factory.features.calibration import (
     PreparedCalibrationCorpus,
     materialize_calibration_corpus,
@@ -73,6 +75,7 @@ def compute_run_fingerprint(
     model_revision: str | None = None,
     toolchain_build: ToolchainBuildIdentity | None = None,
     calibration: CalibrationIdentity | None = None,
+    upstream_snapshot: UpstreamSnapshotIdentity | None = None,
 ) -> str:
     """Hash the canonical effective inputs for a pipeline run."""
     try:
@@ -86,6 +89,11 @@ def compute_run_fingerprint(
 
     if toolchain_build is not None and toolchain_build.llama_cpp_commit != toolchain_sha:
         raise PipelineError("Toolchain build identity does not match the llama.cpp revision.")
+
+    if upstream_snapshot is not None and (
+        upstream_snapshot.repo_id != config.repo_id or upstream_snapshot.revision != source_sha
+    ):
+        raise PipelineError("Upstream snapshot identity does not match the repository or revision.")
 
     external_sha256 = (
         _hash_optional_file(config.external_corpus_path) if config.use_imatrix else None
@@ -104,6 +112,8 @@ def compute_run_fingerprint(
         fingerprint_version = 3
     if calibration is not None:
         fingerprint_version = 4
+    if upstream_snapshot is not None:
+        fingerprint_version = 5
 
     payload = {
         "fingerprint_version": fingerprint_version,
@@ -123,6 +133,8 @@ def compute_run_fingerprint(
         payload["llama_cpp_build_id"] = toolchain_build.build_id
     if calibration is not None:
         payload["calibration"] = calibration.model_dump(mode="json")
+    if upstream_snapshot is not None:
+        payload["upstream_snapshot_id"] = upstream_snapshot.snapshot_id
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:32]
 
@@ -199,7 +211,9 @@ class PipelineOrchestrator:
         _check_cancelled(cancel_event, "acquisition")
         model_revision = resolve_model_revision(self.config.repo_id, self.config.revision)
         _check_cancelled(cancel_event, "acquisition")
-        model_dir = acquire_model(repo_id=self.config.repo_id, revision=model_revision)
+        snapshot = acquire_verified_model(repo_id=self.config.repo_id, revision=model_revision)
+        model_dir = snapshot.directory
+        upstream_snapshot = snapshot.identity
 
         _check_cancelled(cancel_event, "conversion")
         adapter = LlamaCppAdapter()
@@ -229,6 +243,7 @@ class PipelineOrchestrator:
             model_revision=model_revision,
             toolchain_build=toolchain_build,
             calibration=calibration,
+            upstream_snapshot=upstream_snapshot,
         )
         workspace = settings.data_dir / "runs" / self.config.model_slug / fingerprint
 
@@ -251,6 +266,8 @@ class PipelineOrchestrator:
             model_revision=model_revision,
             requested_model_revision=self.config.revision,
             model_dir=str(model_dir),
+            upstream_snapshot_id=upstream_snapshot.snapshot_id,
+            upstream_snapshot=upstream_snapshot.model_dump_json(),
             preflight="passed",
         )
         if calibration is not None:
@@ -277,6 +294,8 @@ class PipelineOrchestrator:
                 workspace_dir=workspace,
                 toolchain=adapter,
             )
+            # Do not record conversion outputs unless the complete source still verifies.
+            revalidate_snapshot(model_dir, upstream_snapshot)
             base_gguf = artifacts.base_gguf
             mmproj_gguf = artifacts.mmproj_gguf
             _record_stage_file(state, "base_gguf", base_gguf, workspace)
@@ -382,12 +401,14 @@ class PipelineOrchestrator:
                     raise PipelineError("Calibration source changed during the pipeline run.")
             if _restore_stage_file(state, "imatrix_path", workspace) is None:
                 raise PipelineError("Importance matrix changed during the pipeline run.")
+        revalidate_snapshot(model_dir, upstream_snapshot)
         if compute_run_fingerprint(
             self.config,
             llama_cpp_commit=llama_commit,
             model_revision=model_revision,
             toolchain_build=toolchain_build,
             calibration=calibration,
+            upstream_snapshot=upstream_snapshot,
         ) != fingerprint:
             raise PipelineError("Pipeline inputs changed during the run.")
         parents = [
@@ -416,6 +437,7 @@ class PipelineOrchestrator:
             parent_artifacts=parents,
             toolchain_build=toolchain_build,
             calibration=calibration,
+            upstream_snapshot=upstream_snapshot,
         )
         state["bundle_dir"] = str(bundle_dir)
         self._save_state(state)

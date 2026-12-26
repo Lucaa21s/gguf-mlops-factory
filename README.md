@@ -120,6 +120,39 @@ legados de outras revisões. O bundle final permanece em `outputs/<slug>-release
 Por enquanto, use slugs diferentes para publicar builds distintos, pois a publicação
 versionada por build ainda não está implementada.
 
+#### Integridade do snapshot upstream
+
+Antes de usar um snapshot, a fábrica consulta o inventário completo de arquivos
+com metadados do commit exato no Hugging Face Hub. Cada arquivo é verificado
+pelo tamanho e pelo OID Git (SHA-1 de blob, para arquivos Git comuns) ou pelo
+SHA-256 LFS (para arquivos LFS). O SHA-256 dos bytes locais de todos os arquivos
+também é calculado, incluindo arquivos de configuração, tokenizers, shards e
+arquivos em subdiretórios. Não são usados timestamps ou o cache de metadados do
+SDK como prova de integridade.
+
+A verificação rejeita caminhos inseguros, colisões de nomes entre Windows e
+Linux, links simbólicos/junções, arquivos inesperados, metadados incompletos e
+conteúdo divergente. Há uma tentativa de download forçado apenas para cada
+arquivo ausente ou divergente, sempre na revisão fixada. Arquivos extras não
+são apagados; inspecione o diretório e mova os arquivos inesperados antes de
+tentar novamente. Somente os metadados internos em `.cache/huggingface/` são
+excluídos do inventário de arquivos do modelo.
+
+A identidade `upstream_snapshot_id` integra o fingerprint versão 5 (inclusive
+para execuções sem imatrix), o estado e o manifesto de publicação, junto com
+os hashes, tamanhos e evidências remotas de todos os arquivos. Builds de
+versões anteriores não são retomados pela primeira vez com essa nova
+identidade; snapshots existentes são verificados e podem ser reutilizados.
+A origem é revalidada depois de uma nova conversão, antes de registrar seu
+resultado, e antes de publicar. Isso exige leituras sequenciais adicionais dos
+pesos grandes, mas não os carrega inteiramente em RAM.
+
+A verificação depende da disponibilidade e da integridade dos metadados
+retornados pelo Hub; não é uma atestação assinada independente nem verifica
+semântica/arquitetura de todos os formatos de modelo. Repositórios sem
+metadados de digest suportados falham de forma explícita. O bloqueio entre
+processos para eliminar janelas de concorrência permanece uma etapa separada.
+
 #### Identidade da calibração e imatrix
 
 Quando `imatrix` está habilitada, o pipeline captura o corpus antes de calcular o
@@ -146,8 +179,7 @@ anterior.
 
 A receita registra os argumentos solicitados ao llama.cpp, não o offload real,
 nem comprova a representatividade estatística ou a reprodutibilidade bit a bit
-da calibração. A integridade de todos os arquivos upstream e o bloqueio entre
-processos continuam sendo etapas separadas.
+da calibração. O bloqueio entre processos continua sendo uma etapa separada.
 
 ### 6. Serving Inteligente em Modo Roteador (`serve`) — Papel 5
 Inicia o `llama-server.exe` em modo roteador com carregamento sob demanda (`--models-autoload`), despejo LRU por margem de VRAM (`--models-memory-margin 512`), porta automática (`--port 0`), contexto nativo (`-c 0`) protegido por auto-fit (`-fit on --fit-target 512 --fit-ctx 4096`), Flash Attention (`-fa on`), KV cache `q8_0` (`-ctk q8_0 -ctv q8_0`), slots unificados (`-np -1`), especulação `ngram-mod` e cache persistente em disco (`-cdisk data/prompt-cache --cache-disk-max-size 4096`):
