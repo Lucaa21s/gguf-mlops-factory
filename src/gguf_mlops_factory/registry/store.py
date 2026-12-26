@@ -51,6 +51,14 @@ class RegistryStore:
         finally:
             connection.close()
 
+    def check_readable(self) -> None:
+        """Probe the configured registry schema without scanning model inventory."""
+        if not self.database_path.is_file():
+            raise sqlite3.OperationalError("Registry database is missing.")
+        with self._connect() as connection:
+            connection.execute("SELECT model_id FROM models LIMIT 1").fetchone()
+            connection.execute("SELECT model_id FROM capabilities LIMIT 1").fetchone()
+
     def initialize(self) -> None:
         with self._connect() as connection:
             # SQLite can reject a concurrent journal-mode transition immediately,

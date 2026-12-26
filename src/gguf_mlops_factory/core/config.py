@@ -14,18 +14,31 @@ class Settings(BaseSettings):
 
     APP_NAME: str = "gguf-mlops-factory"
     LOG_LEVEL: str = "INFO"
+    LOG_FORMAT: str = "console"
     GGUF_FACTORY_ROOT: Path = Field(default_factory=lambda: Path.cwd().resolve())
-    HF_TOKEN: str | None = None
+    HF_TOKEN: str | None = Field(default=None, repr=False)
     CUDA_ARCHITECTURES: str = "86"
     CPU_THREADS: int = 14
     MIN_FREE_RAM_GB: float = 8.0
     MIN_FREE_VRAM_MB: int = 4096
     MIN_FREE_DISK_GB: float = 20.0
     LLAMA_CPP_COMMIT: str | None = None
-    LLAMA_API_KEY: str | None = None
+    LLAMA_API_KEY: str | None = Field(default=None, repr=False)
     API_HOST: str = "127.0.0.1"
     API_PORT: int = 8088
-    API_KEY: str | None = None
+    API_KEY: str | None = Field(default=None, repr=False)
+    API_READ_KEY: str | None = Field(default=None, repr=False)
+    API_MAX_PENDING_JOBS: int = Field(default=32, ge=1, le=1024)
+    API_MAX_RETAINED_JOBS: int = Field(default=10_000, ge=1)
+    API_MAX_CONNECTIONS: int = Field(default=16, ge=1, le=256)
+
+
+    @field_validator("LOG_FORMAT")
+    @classmethod
+    def _validate_log_format(cls, value: str) -> str:
+        if value not in {"console", "json"}:
+            raise ValueError("LOG_FORMAT must be console or json.")
+        return value
 
     @field_validator("GGUF_FACTORY_ROOT", mode="before")
     @classmethod

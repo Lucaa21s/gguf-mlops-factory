@@ -8,6 +8,7 @@ from rich.table import Table
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.api import JobManager, create_control_plane_server
+from gguf_mlops_factory.api.policy import validate_build
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.contracts import (
     EvalStatus,
@@ -35,7 +36,7 @@ console = Console()
 
 @app.callback()
 def main_callback() -> None:
-    setup_logging(settings.LOG_LEVEL)
+    setup_logging(settings.LOG_LEVEL, settings.LOG_FORMAT)
 
 
 @app.command("preflight")
@@ -337,13 +338,20 @@ def cmd_serve_api(
     catalog = ModelCapabilityCatalog(_registry_store())
     job_manager: JobManager | None = None
     try:
-        job_manager = JobManager(database_path=settings.data_dir / "jobs.sqlite3")
+        job_manager = JobManager(
+            database_path=settings.data_dir / "jobs.sqlite3",
+            max_pending_jobs=settings.API_MAX_PENDING_JOBS,
+            max_retained_jobs=settings.API_MAX_RETAINED_JOBS,
+            build_policy=lambda job: validate_build(job, settings.data_dir / "api-corpora"),
+        )
         server = create_control_plane_server(
             catalog=catalog,
             job_manager=job_manager,
             host=resolved_host,
             port=resolved_port,
-            api_key=resolved_key,
+            api_key=resolved_key or None,
+            read_api_key=settings.API_READ_KEY or None,
+            max_connections=settings.API_MAX_CONNECTIONS,
         )
     except (AppError, OSError, ValueError) as exc:
         if job_manager is not None:
