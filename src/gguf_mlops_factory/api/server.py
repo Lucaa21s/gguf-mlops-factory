@@ -100,7 +100,11 @@ class ControlPlaneServer(ThreadingHTTPServer):
         self._overloaded = 0
         super().__init__(server_address, _ControlPlaneHandler)
 
-    def process_request(self, request: socket.socket, client_address: Any) -> None:
+    def process_request(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any,
+    ) -> None:
+        if not isinstance(request, socket.socket):
+            raise TypeError("The HTTP control plane requires a TCP socket.")
         if not self._slots.acquire(blocking=False):
             with self._metrics_lock:
                 self._overloaded += 1
@@ -121,7 +125,9 @@ class ControlPlaneServer(ThreadingHTTPServer):
             self._slots.release()
             raise
 
-    def process_request_thread(self, request: socket.socket, client_address: Any) -> None:
+    def process_request_thread(
+        self, request: socket.socket | tuple[bytes, socket.socket], client_address: Any,
+    ) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
