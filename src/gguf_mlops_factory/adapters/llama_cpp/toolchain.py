@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 from gguf_mlops_factory.adapters.llama_cpp.build_identity import (
@@ -245,12 +246,10 @@ class ToolchainMixin:
 
         # Inherit the last requested FA recipe unless the caller explicitly selects another.
         previous_fa = _DEFAULT_FA_QUANTS
-        try:
+        with suppress(AdapterError):
             previous_fa = dict(self._read_stamp().cmake_definitions).get(
                 "GGML_CUDA_FA_QUANTS", _DEFAULT_FA_QUANTS
             )
-        except AdapterError:
-            pass
         resolved_fa = "all" if fa_all_quants else (fa_quants or previous_fa)
         definitions = _build_definitions(resolved_fa)
         generator = (
