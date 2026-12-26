@@ -56,6 +56,7 @@ def test_gpu_telemetry_wraps_command_errors(
 
 
 def test_host_telemetry_parses_cim_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("gguf_mlops_factory.adapters.telemetry.platform.system", lambda: "Windows")
     monkeypatch.setattr("shutil.which", lambda name: name if name == "pwsh" else None)
     run = MagicMock(
         return_value=subprocess.CompletedProcess(
@@ -79,6 +80,7 @@ def test_host_telemetry_parses_cim_output(monkeypatch: pytest.MonkeyPatch) -> No
 def test_host_telemetry_fails_when_powershell_is_missing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("gguf_mlops_factory.adapters.telemetry.platform.system", lambda: "Windows")
     monkeypatch.setattr("shutil.which", lambda _name: None)
     run = MagicMock()
     monkeypatch.setattr(subprocess, "run", run)
@@ -89,6 +91,7 @@ def test_host_telemetry_fails_when_powershell_is_missing(
 
 
 def test_host_telemetry_wraps_invalid_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("gguf_mlops_factory.adapters.telemetry.platform.system", lambda: "Windows")
     monkeypatch.setattr("shutil.which", lambda name: name)
     monkeypatch.setattr(
         subprocess,
@@ -97,4 +100,27 @@ def test_host_telemetry_wraps_invalid_json(monkeypatch: pytest.MonkeyPatch) -> N
     )
 
     with pytest.raises(AdapterError, match="Failed to query Windows host RAM via CIM"):
+        SystemTelemetryAdapter().get_memory_info()
+
+
+def test_linux_memory_uses_available_not_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("gguf_mlops_factory.adapters.telemetry.platform.system", lambda: "Linux")
+    monkeypatch.setattr("gguf_mlops_factory.adapters.telemetry.platform.release", lambda: "test")
+    monkeypatch.setattr(
+        "pathlib.Path.read_text",
+        lambda *_args, **_kwargs: (
+            "MemTotal: 16777216 kB\nMemFree: 1 kB\nMemAvailable: 8388608 kB\n"
+        ),
+    )
+    assert SystemTelemetryAdapter().get_memory_info() == {
+        "total_memory_gb": 16.0, "free_memory_gb": 8.0, "os_build": "test",
+    }
+
+
+def test_linux_memory_missing_available_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("gguf_mlops_factory.adapters.telemetry.platform.system", lambda: "Linux")
+    monkeypatch.setattr(
+        "pathlib.Path.read_text", lambda *_args, **_kwargs: "MemTotal: 16777216 kB\n",
+    )
+    with pytest.raises(AdapterError, match="Linux host RAM"):
         SystemTelemetryAdapter().get_memory_info()

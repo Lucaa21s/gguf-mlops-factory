@@ -15,7 +15,7 @@ from gguf_mlops_factory.core.contracts import (
 )
 from gguf_mlops_factory.registry.matching import match_model
 
-_SCHEMA_VERSION = 4
+_SCHEMA_VERSION = 5
 
 
 def _canonical_manifest_json(manifest: ArtifactManifest) -> str:
@@ -212,6 +212,11 @@ class RegistryStore:
                     "ON resource_profiles(model_id, quant_type, artifact_id)"
                 )
                 connection.execute("PRAGMA user_version = 4")
+            if version < 5:
+                connection.execute(
+                    "ALTER TABLE benchmarks ADD COLUMN protocol_json TEXT NOT NULL DEFAULT '{}'"
+                )
+                connection.execute("PRAGMA user_version = 5")
 
     def register_manifest(self, manifest: ArtifactManifest) -> None:
         self._register_manifest(manifest, dry_run=False)
@@ -601,6 +606,20 @@ class RegistryStore:
                 ),
             )
 
+    def list_build_evaluations(self, build_id: str) -> list[dict[str, Any]]:
+        """Return exact artifact-scoped observations, newest first, in one snapshot."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT e.*, a.sha256 AS artifact_sha256
+                FROM evaluations e JOIN artifacts a ON a.artifact_id=e.artifact_id
+                WHERE a.build_id=? AND a.role='weights'
+                ORDER BY e.created_at DESC, e.rowid DESC
+                """,
+                (build_id,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def add_benchmark(
         self,
         artifact_id: str,
@@ -611,14 +630,16 @@ class RegistryStore:
         driver_version: str | None = None,
         llama_cpp_commit: str | None = None,
         created_at: str = "",
+        *,
+        protocol: dict[str, Any] | None = None,
     ) -> None:
         with self._connect() as connection:
             connection.execute(
                 """
                 INSERT INTO benchmarks(
                     artifact_id, depth, pp_tok_s, tg_tok_s, gpu_name,
-                    driver_version, llama_cpp_commit, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP))
+                    driver_version, llama_cpp_commit, created_at, protocol_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), CURRENT_TIMESTAMP), ?)
                 ON CONFLICT DO NOTHING
                 """,
                 (
@@ -630,6 +651,7 @@ class RegistryStore:
                     driver_version,
                     llama_cpp_commit,
                     created_at,
+                    json.dumps(protocol or {}, sort_keys=True, allow_nan=False),
                 ),
             )
 

@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     HF_TOKEN: str | None = Field(default=None, repr=False)
     CUDA_ARCHITECTURES: str = "86"
     CPU_THREADS: int = 14
+    NATIVE_EVAL_TIMEOUT_SECONDS: int = Field(default=7200, ge=1)
     MIN_FREE_RAM_GB: float = 8.0
     MIN_FREE_VRAM_MB: int = 4096
     MIN_FREE_DISK_GB: float = 20.0

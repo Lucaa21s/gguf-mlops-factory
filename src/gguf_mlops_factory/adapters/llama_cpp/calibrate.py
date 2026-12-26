@@ -213,6 +213,7 @@ class CalibrateMixin:
                 encoding="utf-8",
                 errors="replace",
                 check=True,
+                timeout=settings.NATIVE_EVAL_TIMEOUT_SECONDS,
             )
         except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-perplexity execution failed: {exc}") from exc

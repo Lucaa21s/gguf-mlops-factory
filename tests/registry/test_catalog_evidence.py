@@ -107,11 +107,12 @@ def test_migrating_v3_preserves_records_without_fabricating_provenance(
         connection.execute("ALTER TABLE resource_profiles DROP COLUMN artifact_id")
         connection.execute("ALTER TABLE capabilities DROP COLUMN eval_id")
         connection.execute("ALTER TABLE builds DROP COLUMN manifest_json")
+        connection.execute("ALTER TABLE benchmarks DROP COLUMN protocol_json")
         connection.execute("PRAGMA user_version = 3")
     migrated = RegistryStore(store.database_path)
     assert migrated.get_manifest(manifest.build_id) is None
     with sqlite3.connect(store.database_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         assert connection.execute("SELECT COUNT(*) FROM evaluations").fetchone()[0] == 1
         assert connection.execute("SELECT artifact_id FROM resource_profiles").fetchone()[0] is None
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []

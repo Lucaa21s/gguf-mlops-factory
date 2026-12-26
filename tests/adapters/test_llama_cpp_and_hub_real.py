@@ -159,6 +159,10 @@ def test_run_bench_modern_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert called_cmd[called_cmd.index("-ctv") + 1] == "q8_0"
     assert called_cmd[called_cmd.index("-t") + 1] == str(settings.CPU_THREADS)
     assert called_cmd[called_cmd.index("-o") + 1] == "json"
+    assert called_cmd[called_cmd.index("-p") + 1] == "512"
+    assert called_cmd[called_cmd.index("-n") + 1] == "128"
+    assert called_cmd[called_cmd.index("-r") + 1] == "5"
+    assert mock_run.call_args.kwargs["timeout"] == settings.NATIVE_EVAL_TIMEOUT_SECONDS
 
 
 def test_compute_imatrix_dkl_probe_flags(
@@ -265,6 +269,7 @@ def test_run_perplexity_and_parser(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         kl_divergence_base=logits,
     )
     kld_cmd: list[str] = mock_run.call_args.args[0]
+    assert mock_run.call_args.kwargs["timeout"] == settings.NATIVE_EVAL_TIMEOUT_SECONDS
     assert "--kl-divergence" in kld_cmd
     assert kld_cmd[kld_cmd.index("--kl-divergence-base") + 1] == str(logits)
 

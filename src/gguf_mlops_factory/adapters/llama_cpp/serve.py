@@ -7,6 +7,11 @@ from gguf_mlops_factory.core.exceptions import AdapterError
 from gguf_mlops_factory.core.logging import logger
 
 
+BENCH_PROMPT_TOKENS = 512
+BENCH_GENERATION_TOKENS = 128
+BENCH_REPETITIONS = 5
+
+
 class ServeMixin:
     def _find_binary(self, name: str) -> Path:
         raise NotImplementedError
@@ -26,6 +31,12 @@ class ServeMixin:
             str(model_gguf),
             "-d",
             depth_arg,
+            "-p",
+            str(BENCH_PROMPT_TOKENS),
+            "-n",
+            str(BENCH_GENERATION_TOKENS),
+            "-r",
+            str(BENCH_REPETITIONS),
             "-ngl",
             "-1",
             "-fa",
@@ -54,6 +65,7 @@ class ServeMixin:
                 encoding="utf-8",
                 errors="replace",
                 check=True,
+                timeout=settings.NATIVE_EVAL_TIMEOUT_SECONDS,
             )
         except (subprocess.SubprocessError, OSError) as exc:
             raise AdapterError(f"llama-bench execution failed: {exc}") from exc

@@ -437,3 +437,91 @@ headers, corpo ou URL bruta e correlacionam submissões e retries pelo ID de job
 As mensagens de falha da API não incluem exceções internas de armazenamento.
 Proteja também os logs de pipeline e os arquivos locais; não são um sandbox
 para modelos ou executáveis de origem desconhecida.
+
+## Qualificação do release e benchmarks reproduzíveis
+
+O comando `run` continua gerando um bundle local v2 imutável e registrando
+seu manifesto como `unvalidated`. A qualificação é uma evidência **separada**:
+um gate aprovado não altera o manifesto, o build ID nem declara capacidades
+funcionais ou multimodais que não tenham sido testadas.
+
+Use o baseline exato registrado como pai do release (consulte o checkpoint
+`data/runs/<slug>/<fingerprint>/PIPELINE_STATE.json`, campo `base_gguf`).
+Escolha um corpus de avaliação representativo, **independente** da calibração.
+Execute uma avaliação para cada GGUF de pesos do bundle:
+
+```powershell
+uv run gguf-mlops-factory eval-quality --base-model <base.gguf> --model <release>/model-Q4_K_M.gguf --eval-file <evaluation.txt> --name model --quant-type Q4_K_M --ctx-size 512
+uv run gguf-mlops-factory bench --model <release>/model-Q4_K_M.gguf --name model --quant-type Q4_K_M --depth 0
+uv run gguf-mlops-factory registry gate-release <release> --eval-file <evaluation.txt> --ctx-size 512 --max-kld 0.05 --min-top-p 95
+```
+
+Repita `eval-quality` para todas as quantizações do release. Se usar
+`--chunks` na avaliação, informe o mesmo valor no gate. O critério também
+permite um teto opcional `--max-ppl`. Os limites são decisões configuráveis
+do operador, não garantias universais de qualidade. O gate verifica os hashes
+de todos os artefatos do bundle, a evidência do Registry, o baseline, corpus,
+contexto, chunks, threads e identidade completa do toolchain. A observação
+compatível mais recente tem precedência: evidência ausente, métricas inválidas,
+corpus idêntico à calibração, ou resultado abaixo dos critérios bloqueiam
+a aprovação. Relatórios são salvos em `evals/gates/<build_id>/<report_id>.json`,
+fora do bundle imutável. O comando retorna código diferente de zero se bloqueado.
+
+Para publicar **somente após aprovação**, adicione a opção
+`--publish-repo org/repo` ao comando `registry gate-release`. O comando
+`run --publish-repo` legado continua disponível por compatibilidade e não
+executa o gate automaticamente. Em produção, use o caminho de publicação
+qualificada; não confunda a aprovação numérica de pesos com validação de
+chat, embeddings, tool calling ou projetores multimodais.
+
+O cache de logits usa SHA-256 integral de baseline e corpus, parâmetros de
+avaliação e identidade do build nativo. O arquivo de logits e sua informação
+de tamanho/hash são verificados antes de reutilização; caches antigos não
+são usados como evidência. Os inputs e a identidade nativa são revalidados
+após a execução. Avaliações modernas registram a identidade do alvo, dados,
+logits, protocolo, limites e métricas em um registro distinto por observação.
+Histórico legado não certifica gates. A interpretação de PPL/KLD/top-p
+não substitui testes de tarefa; a execução usa a política de offload padrão
+do binário no teste de qualidade, sem promessa de igualdade bit a bit entre
+drivers e hardwares.
+
+O benchmark fixa prompt de 512 tokens, geração de 128 tokens, cinco
+repetições, KV cache q8_0, Flash Attention e as threads configuradas.
+Cada profundidade requer observações de prompt e geração válidas. O
+schema 5 do Registry preserva benchmarks antigos e adiciona o protocolo
+JSON das novas observações, com identidade do artefato, toolchain, parâmetros
+e informações de CPU/GPU/driver disponíveis. Regressões modernas só são
+comparadas com protocolos correspondentes e evidência de hardware disponível;
+resultados históricos sem proveniência não certificam essas comparações.
+O gate atual usa métricas de qualidade, não um mínimo de throughput.
+
+Qualidade e benchmark compartilham o lock de execução do pipeline, incluindo
+a gravação do histórico, e cada subprocesso dessas duas operações tem um
+timeout configurável por `NATIVE_EVAL_TIMEOUT_SECONDS` (padrão 7200 segundos).
+Isso não constitui um supervisor de processos órfãos. A leitura de RAM no
+Linux utiliza `MemAvailable` em `/proc/meminfo` (telemetria do host, não
+uma quota de cgroup); Windows mantém CIM.
+
+### Validação nativa opcional
+
+A suíte portátil não baixa modelos nem executa GPU. O teste
+`tests/features/test_native_release_e2e.py` é opt-in e utiliza uma raiz
+temporária isolada. Ele executa aquisição por SHA, conversão, calibração
+externa, imatrix, Q4_K_M, empacotamento, avaliação, benchmark e gate,
+sem realizar upload. Requer GPU NVIDIA, CUDA/toolchain compatível, disco,
+rede para o Hub e o llama.cpp, um modelo pequeno suportado e corpora
+independentes suficientemente extensos. Configure:
+
+- `GGUF_NATIVE_E2E=1`
+- `GGUF_E2E_REPO_ID`
+- `GGUF_E2E_MODEL_REVISION` (SHA completo de 40 caracteres)
+- `GGUF_E2E_LLAMA_COMMIT` (SHA completo de 40 caracteres)
+- `GGUF_E2E_CALIBRATION_FILE` e `GGUF_E2E_EVAL_FILE`
+- Opcionalmente `GGUF_E2E_MAX_KLD=0.10` e `GGUF_E2E_MIN_TOP_P=90`
+
+```powershell
+uv run pytest --strict-markers -m hardware tests/features/test_native_release_e2e.py
+```
+
+Não execute sem reservar os recursos e verificar a origem e licença do modelo.
+A aprovação exige que as métricas reais cumpram os critérios informados.

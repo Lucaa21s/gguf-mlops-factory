@@ -17,11 +17,13 @@ from gguf_mlops_factory.core.contracts import (
     ValidationStatus,
 )
 from gguf_mlops_factory.core.exceptions import AppError
+from gguf_mlops_factory.core.fs import compute_file_sha256
 from gguf_mlops_factory.core.logging import setup_logging
 from gguf_mlops_factory.evolution.benchmark import run_empirical_benchmark
 from gguf_mlops_factory.features.orchestrator import PipelineConfig, PipelineOrchestrator
 from gguf_mlops_factory.features.preflight import run_preflight
 from gguf_mlops_factory.features.quality import evaluate_quant_quality
+from gguf_mlops_factory.features.release_gate import GatePolicy, gate_release
 from gguf_mlops_factory.registry import ModelCapabilityCatalog, RegistryStore
 from gguf_mlops_factory.registry.ingestion import ingest_manifest, migrate_legacy_history
 from gguf_mlops_factory.registry.reconciliation import reconcile_releases
@@ -171,12 +173,14 @@ def cmd_bench(
     model_path: Annotated[Path, typer.Option("--model", help="Path to quantized .gguf artifact.")],
     name: Annotated[str, typer.Option("--name", help="Model display name for evals log.")],
     quant_type: Annotated[str, typer.Option("--quant-type", help="Quantization label.")] = "Q4_K_M",
+    depth: Annotated[list[int] | None, typer.Option("--depth", min=0)] = None,
 ) -> None:
     try:
         entries = run_empirical_benchmark(
             model_gguf=model_path,
             model_name=name,
             quant_type=quant_type,
+            depths=tuple(depth) if depth else (0, 4096, 16384),
         )
         console.print(
             f"[bold green]Recorded {len(entries)} benchmark entries[/bold green] "
@@ -465,6 +469,36 @@ def cmd_registry_reconcile_releases(
             raise typer.Exit(code=1)
     except (AppError, OSError, ValueError) as exc:
         console.print(f"[bold red]Release reconciliation failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@registry_app.command("gate-release")
+def cmd_registry_gate_release(
+    bundle: Annotated[Path, typer.Argument(help="Verified release bundle directory.")],
+    eval_file: Annotated[Path, typer.Option("--eval-file", help="Independent evaluation corpus.")],
+    ctx_size: Annotated[int, typer.Option("--ctx-size", min=1)] = 512,
+    chunks: Annotated[int | None, typer.Option("--chunks", min=1)] = None,
+    max_kld: Annotated[float, typer.Option("--max-kld", min=0)] = 0.05,
+    min_top_p: Annotated[float, typer.Option("--min-top-p", min=0, max=100)] = 95.0,
+    max_ppl: Annotated[float | None, typer.Option("--max-ppl", min=0)] = None,
+    publish_repo: Annotated[
+        str | None, typer.Option("--publish-repo", help="Publish only if the quality gate passes."),
+    ] = None,
+) -> None:
+    try:
+        if not eval_file.is_file() or eval_file.stat().st_size <= 0:
+            raise ValueError("Evaluation corpus must be a non-empty file.")
+        policy = GatePolicy(
+            eval_file_sha256=compute_file_sha256(eval_file), context_size=ctx_size,
+            chunks=chunks, cpu_threads=settings.CPU_THREADS, max_mean_kld=max_kld,
+            min_same_top_p_pct=min_top_p, max_ppl=max_ppl,
+        )
+        result = gate_release(bundle, _registry_store(), policy, publish_repo=publish_repo)
+        console.print_json(json.dumps(result))
+        if result["status"] != "pass":
+            raise typer.Exit(code=1)
+    except (AppError, OSError, ValueError) as exc:
+        console.print(f"[bold red]Release gate failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 
 
