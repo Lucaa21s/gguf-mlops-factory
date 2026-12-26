@@ -19,6 +19,7 @@ SUPPORTED_QUANTS: tuple[str, ...] = (
 )
 
 DEFAULT_MAX_BUFFER_SIZE_MIB = 4096
+DEFAULT_QUANT_TYPES = ("Q4_K_M", "Q5_K_M", "Q8_0")
 
 
 @dataclass(frozen=True)
@@ -37,12 +38,29 @@ class QuantRecipe:
     dry_run: bool = False
 
 
+def normalize_quant_types(quant_types: list[str] | None) -> list[str]:
+    """Resolve defaults and normalize quantization targets without duplicate work."""
+    raw_targets = quant_types if quant_types else DEFAULT_QUANT_TYPES
+    targets = list(dict.fromkeys(q.strip().upper() for q in raw_targets if q.strip()))
+    if not targets:
+        raise PipelineError("At least one quantization type is required.")
+    invalid = [q for q in targets if q not in SUPPORTED_QUANTS]
+    if invalid:
+        raise PipelineError(
+            f"Unsupported quantization types: {', '.join(invalid)}. "
+            f"Supported: {', '.join(SUPPORTED_QUANTS)}"
+        )
+    return targets
+
+
 def quantize_model(
     base_gguf: Path,
     model_slug: str,
     quant_types: list[str] | None = None,
     imatrix_path: Path | None = None,
     recipe: QuantRecipe | None = None,
+    *,
+    workspace_dir: Path | None = None,
 ) -> list[Path]:
     if not base_gguf.exists():
         raise PipelineError(f"Base GGUF file not found for quantization: {base_gguf}")
@@ -51,21 +69,20 @@ def quantize_model(
     if active_recipe.target_bpw is not None and active_recipe.target_size is not None:
         raise PipelineError("QuantRecipe cannot specify both target_bpw and target_size.")
 
-    raw_targets = quant_types if quant_types else ["Q4_K_M", "Q5_K_M", "Q8_0"]
-    targets = list(dict.fromkeys(q.strip().upper() for q in raw_targets if q.strip()))
-    invalid = [q for q in targets if q not in SUPPORTED_QUANTS]
-    if invalid:
-        raise PipelineError(
-            f"Unsupported quantization types: {', '.join(invalid)}. "
-            f"Supported: {', '.join(SUPPORTED_QUANTS)}"
-        )
+    targets = normalize_quant_types(quant_types)
 
     adapter = LlamaCppAdapter()
     adapter.ensure_built()
 
-    out_dir = settings.outputs_dir / model_slug
+    out_dir = (
+        workspace_dir / "quantized"
+        if workspace_dir is not None
+        else settings.outputs_dir / model_slug
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
-    state_dir = settings.data_dir / "state"
+    state_dir = (
+        workspace_dir / "state" if workspace_dir is not None else settings.data_dir / "state"
+    )
     state_dir.mkdir(parents=True, exist_ok=True)
 
     produced: list[Path] = []

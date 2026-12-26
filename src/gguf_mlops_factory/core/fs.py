@@ -56,6 +56,13 @@ def validate_repo_id(repo_id: str) -> str:
     return cleaned
 
 
+def validate_commit_sha(value: str, label: str = "commit SHA") -> str:
+    """Validate and normalize a full Git commit SHA, not a mutable ref."""
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", value):
+        raise ValueError(f"Invalid {label}: expected a full 40-character hexadecimal SHA.")
+    return value.lower()
+
+
 def validate_contained_file(
     file_path: Path | str,
     allowed_roots: tuple[Path, ...],

@@ -82,4 +82,6 @@ markers = [
 ]
 
 [tool.poe.tasks]
-check = { shell = "ruff check . && mypy src tests && pytest" }
+check = { shell = "ruff check . && mypy src tests && pytest --strict-markers" }
+check-portable = { shell = 'ruff check . && mypy src tests && pytest --strict-markers -m "not hardware"' }
+check-hardware = { cmd = "pytest --strict-markers -m hardware" }

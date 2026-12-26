@@ -1,6 +1,8 @@
 import hashlib
 import json
+import sys
 import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,18 +13,19 @@ from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.fs import (
     atomic_write_json,
     compute_file_sha256,
+    validate_commit_sha,
     validate_contained_file,
     validate_repo_id,
     validate_slug,
 )
 from gguf_mlops_factory.core.logging import logger
-from gguf_mlops_factory.features.acquisition import acquire_model
+from gguf_mlops_factory.features.acquisition import acquire_model, resolve_model_revision
 from gguf_mlops_factory.features.calibration import build_calibration_corpus
 from gguf_mlops_factory.features.conversion import convert_hf_to_gguf
 from gguf_mlops_factory.features.imatrix import generate_imatrix
 from gguf_mlops_factory.features.preflight import run_preflight
 from gguf_mlops_factory.features.publisher import package_and_publish
-from gguf_mlops_factory.features.quantizer import quantize_model
+from gguf_mlops_factory.features.quantizer import normalize_quant_types, quantize_model
 
 
 @dataclass(frozen=True)
@@ -39,10 +42,12 @@ class PipelineConfig:
     enforce_ram_guard: bool = True
 
 
-def _hash_optional_file(path: Path | None) -> str:
-    if path is None or not path.exists() or not path.is_file():
-        return "none"
-    return compute_file_sha256(path, chunk_size=65536)[:16]
+def _hash_optional_file(path: Path | None) -> str | None:
+    if path is None:
+        return None
+    if not path.is_file():
+        raise PipelineError(f"Calibration corpus is not a file: {path}")
+    return compute_file_sha256(path)
 
 
 def _check_cancelled(cancel_event: threading.Event | None, stage: str) -> None:
@@ -50,21 +55,63 @@ def _check_cancelled(cancel_event: threading.Event | None, stage: str) -> None:
         raise InterruptedError(f"Pipeline cancelled before stage '{stage}'.")
 
 
-def compute_run_fingerprint(config: PipelineConfig, llama_cpp_commit: str | None) -> str:
-    quants = ",".join(sorted(config.quant_types)) if config.quant_types else "default"
-    corpus_hash = _hash_optional_file(config.external_corpus_path)
-    payload = "|".join(
-        [
-            f"repo={config.repo_id}",
-            f"rev={config.revision}",
-            f"outtype={config.outtype.lower()}",
-            f"quants={quants}",
-            f"imatrix={config.use_imatrix}",
-            f"corpus={corpus_hash}",
-            f"llama_cpp={llama_cpp_commit or 'unknown'}",
-        ]
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+def compute_run_fingerprint(
+    config: PipelineConfig,
+    llama_cpp_commit: str | None,
+    *,
+    model_revision: str | None = None,
+) -> str:
+    """Hash the canonical effective inputs for a pipeline run."""
+    try:
+        source_sha = validate_commit_sha(
+            model_revision if model_revision is not None else config.revision,
+            label="model revision",
+        )
+        toolchain_sha = validate_commit_sha(llama_cpp_commit or "", label="llama.cpp revision")
+    except ValueError as exc:
+        raise PipelineError(str(exc)) from exc
+
+    payload = {
+        "fingerprint_version": 2,
+        "repo_id": config.repo_id,
+        "model_slug": config.model_slug,
+        "model_revision": source_sha,
+        "outtype": config.outtype.strip().lower(),
+        "quant_types": sorted(normalize_quant_types(config.quant_types)),
+        "use_imatrix": config.use_imatrix,
+        "external_corpus_sha256": (
+            _hash_optional_file(config.external_corpus_path) if config.use_imatrix else None
+        ),
+        "llama_cpp_commit": toolchain_sha,
+        "python_version": sys.version.split()[0],
+        "cuda_architectures": settings.CUDA_ARCHITECTURES,
+        "cpu_threads": settings.CPU_THREADS,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:32]
+
+
+def _restore_stage_file(state: dict[str, str], key: str, workspace: Path) -> Path | None:
+    raw = state.get(key)
+    expected_hash = state.get(f"{key}_sha256")
+    if not raw or not expected_hash:
+        return None
+    try:
+        path = validate_contained_file(raw, allowed_roots=(workspace,), label=key)
+        if compute_file_sha256(path) == expected_hash:
+            return path
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _record_stage_file(state: dict[str, str], key: str, path: Path, workspace: Path) -> None:
+    try:
+        checked = validate_contained_file(path, allowed_roots=(workspace,), label=key)
+        state[key] = str(checked)
+        state[f"{key}_sha256"] = compute_file_sha256(checked)
+    except (OSError, ValueError) as exc:
+        raise PipelineError(f"Could not verify pipeline artifact '{key}': {exc}") from exc
 
 
 class PipelineOrchestrator:
@@ -84,8 +131,8 @@ class PipelineOrchestrator:
             repo_id=safe_repo,
             model_slug=safe_slug,
             revision=config.revision,
-            outtype=config.outtype,
-            quant_types=config.quant_types,
+            outtype=config.outtype.strip().lower(),
+            quant_types=normalize_quant_types(config.quant_types),
             use_imatrix=config.use_imatrix,
             external_corpus_path=config.external_corpus_path,
             hf_publish_repo_id=config.hf_publish_repo_id,
@@ -110,105 +157,156 @@ class PipelineOrchestrator:
         atomic_write_json(self.state_file, state)
 
     def run(self, cancel_event: threading.Event | None = None) -> Path:
+        # Resolve the source and prepare the actual toolchain before identifying the run.
         _check_cancelled(cancel_event, "preflight")
-        llama_commit = LlamaCppAdapter().get_repo_commit()
-        fingerprint = compute_run_fingerprint(self.config, llama_cpp_commit=llama_commit)
+        run_preflight(enforce_ram_guard=self.config.enforce_ram_guard)
+        _check_cancelled(cancel_event, "acquisition")
+        model_revision = resolve_model_revision(self.config.repo_id, self.config.revision)
+        _check_cancelled(cancel_event, "acquisition")
+        model_dir = acquire_model(repo_id=self.config.repo_id, revision=model_revision)
+
+        _check_cancelled(cancel_event, "conversion")
+        adapter = LlamaCppAdapter()
+        adapter.ensure_built(pin_commit=settings.LLAMA_CPP_COMMIT)
+        llama_commit = adapter.get_repo_commit()
+        if settings.LLAMA_CPP_COMMIT and not (
+            llama_commit and llama_commit.startswith(settings.LLAMA_CPP_COMMIT.lower())
+        ):
+            raise PipelineError("The checked-out llama.cpp revision does not match the pin.")
+        fingerprint = compute_run_fingerprint(
+            self.config, llama_cpp_commit=llama_commit, model_revision=model_revision
+        )
+        workspace = settings.data_dir / "runs" / self.config.model_slug / fingerprint
 
         state = self._load_state()
         previous_fp = state.get("run_fingerprint")
-        if previous_fp and previous_fp != fingerprint:
-            logger.warning(
-                "pipeline_state_invalidated",
-                model_slug=self.config.model_slug,
-                previous_fingerprint=previous_fp,
-                new_fingerprint=fingerprint,
-            )
+        if previous_fp != fingerprint or state.get("model_dir") != str(model_dir):
+            if state:
+                logger.warning(
+                    "pipeline_state_invalidated",
+                    model_slug=self.config.model_slug,
+                    previous_fingerprint=previous_fp,
+                    new_fingerprint=fingerprint,
+                )
             state = {}
 
-        state["run_fingerprint"] = fingerprint
-        state["llama_cpp_commit"] = llama_commit or "unknown"
+        state.update(
+            run_fingerprint=fingerprint,
+            llama_cpp_commit=llama_commit or "",
+            model_revision=model_revision,
+            requested_model_revision=self.config.revision,
+            model_dir=str(model_dir),
+            preflight="passed",
+        )
+        self._save_state(state)
         logger.info(
             "pipeline_start",
             model_slug=self.config.model_slug,
             run_fingerprint=fingerprint,
+            model_revision=model_revision,
             llama_cpp_commit=llama_commit,
             resume_keys=list(state),
         )
 
-        # Stage 1: Preflight
-        run_preflight(enforce_ram_guard=self.config.enforce_ram_guard)
-        state["preflight"] = "passed"
-        self._save_state(state)
-
-        # Stage 2: Acquisition
-        _check_cancelled(cancel_event, "acquisition")
-        if "model_dir" in state and Path(state["model_dir"]).exists():
-            model_dir = Path(state["model_dir"])
-        else:
-            model_dir = acquire_model(repo_id=self.config.repo_id, revision=self.config.revision)
-            state["model_dir"] = str(model_dir)
-            self._save_state(state)
-
         # Stage 3: Conversion
         _check_cancelled(cancel_event, "conversion")
-        same_outtype = state.get("base_outtype") == self.config.outtype.lower()
-        if same_outtype and "base_gguf" in state and Path(state["base_gguf"]).exists():
-            base_gguf = Path(state["base_gguf"])
-            mmproj_gguf = (
-                Path(state["mmproj_gguf"])
-                if state.get("mmproj_gguf") and Path(state["mmproj_gguf"]).exists()
-                else None
-            )
-        else:
+        base_gguf = _restore_stage_file(state, "base_gguf", workspace)
+        mmproj_gguf = _restore_stage_file(state, "mmproj_gguf", workspace)
+        if base_gguf is None or (state.get("mmproj_gguf") and mmproj_gguf is None):
             artifacts = convert_hf_to_gguf(
                 model_dir=model_dir,
                 model_slug=self.config.model_slug,
                 outtype=self.config.outtype,
+                workspace_dir=workspace,
             )
             base_gguf = artifacts.base_gguf
             mmproj_gguf = artifacts.mmproj_gguf
-            state["base_gguf"] = str(base_gguf)
-            state["base_outtype"] = self.config.outtype.lower()
-            state["mmproj_gguf"] = str(mmproj_gguf) if mmproj_gguf else ""
+            _record_stage_file(state, "base_gguf", base_gguf, workspace)
+            state["base_outtype"] = self.config.outtype
+            if mmproj_gguf is not None:
+                _record_stage_file(state, "mmproj_gguf", mmproj_gguf, workspace)
+            else:
+                state.pop("mmproj_gguf", None)
+                state.pop("mmproj_gguf_sha256", None)
             state.pop("imatrix_path", None)
+            state.pop("imatrix_path_sha256", None)
+            state.pop("quantized_count", None)
             self._save_state(state)
 
         # Stage 4 & 5: Official Model Calibration + Importance Matrix
         _check_cancelled(cancel_event, "calibration")
         imatrix_path: Path | None = None
         if self.config.use_imatrix:
-            if "imatrix_path" in state and Path(state["imatrix_path"]).exists():
-                imatrix_path = Path(state["imatrix_path"])
-            else:
+            imatrix_path = _restore_stage_file(state, "imatrix_path", workspace)
+            if imatrix_path is None:
                 corpus_path = build_calibration_corpus(
                     model_dir=model_dir,
                     model_slug=self.config.model_slug,
                     external_corpus_path=self.config.external_corpus_path,
+                    workspace_dir=workspace,
                 )
                 imatrix_path = generate_imatrix(
                     model_gguf=base_gguf,
                     calibration_file=corpus_path,
                     model_slug=self.config.model_slug,
+                    workspace_dir=workspace,
                 )
-                state["imatrix_path"] = str(imatrix_path)
+                _record_stage_file(state, "imatrix_path", imatrix_path, workspace)
+                state.pop("quantized_count", None)
                 self._save_state(state)
 
         # Stage 6: Quantization
         _check_cancelled(cancel_event, "quantization")
-        quantized_files = quantize_model(
-            base_gguf=base_gguf,
-            model_slug=self.config.model_slug,
-            quant_types=self.config.quant_types,
-            imatrix_path=imatrix_path,
-        )
-        state["quantized_count"] = str(len(quantized_files))
-        self._save_state(state)
+        targets = normalize_quant_types(self.config.quant_types)
+        quantized_files: list[Path] = []
+        if state.get("quantized_count") == str(len(targets)):
+            for quant_type in targets:
+                cached = _restore_stage_file(state, f"quantized_{quant_type}", workspace)
+                if cached is None or cached.name != f"{self.config.model_slug}-{quant_type}.gguf":
+                    quantized_files = []
+                    break
+                quantized_files.append(cached)
+
+        if not quantized_files:
+            # Never overwrite a prior quantized file: it might be linked into a release.
+            attempt_dir = workspace / "quantization" / uuid.uuid4().hex
+            quantized_files = quantize_model(
+                base_gguf=base_gguf,
+                model_slug=self.config.model_slug,
+                quant_types=targets,
+                imatrix_path=imatrix_path,
+                workspace_dir=attempt_dir,
+            )
+            if len(quantized_files) != len(targets):
+                raise PipelineError("Quantization did not produce the requested artifact count.")
+            for quant_type, artifact in zip(targets, quantized_files, strict=True):
+                if artifact.name != f"{self.config.model_slug}-{quant_type}.gguf":
+                    raise PipelineError("Quantization produced an unexpected artifact name.")
+                _record_stage_file(state, f"quantized_{quant_type}", artifact, workspace)
+            state["quantized_count"] = str(len(quantized_files))
+            self._save_state(state)
 
         # Stage 7: Packaging & Publishing
         _check_cancelled(cancel_event, "packaging")
-        parents = [ParentArtifactRef(role="base_gguf", filename=base_gguf.name)]
+        if adapter.get_repo_commit() != llama_commit:
+            raise PipelineError("llama.cpp revision changed during the pipeline run.")
+        if compute_run_fingerprint(
+            self.config, llama_cpp_commit=llama_commit, model_revision=model_revision
+        ) != fingerprint:
+            raise PipelineError("Pipeline inputs changed during the run.")
+        parents = [
+            ParentArtifactRef(
+                role="base_gguf", filename=base_gguf.name, sha256=state["base_gguf_sha256"]
+            )
+        ]
         if imatrix_path is not None:
-            parents.append(ParentArtifactRef(role="imatrix", filename=imatrix_path.name))
+            parents.append(
+                ParentArtifactRef(
+                    role="imatrix",
+                    filename=imatrix_path.name,
+                    sha256=state["imatrix_path_sha256"],
+                )
+            )
         bundle_dir = package_and_publish(
             model_slug=self.config.model_slug,
             artifacts=quantized_files,
@@ -216,7 +314,7 @@ class PipelineOrchestrator:
             hf_repo_id=self.config.hf_publish_repo_id,
             private=self.config.private,
             repo_id=self.config.repo_id,
-            model_revision=self.config.revision,
+            model_revision=model_revision,
             run_fingerprint=fingerprint,
             llama_cpp_commit=llama_commit,
             parent_artifacts=parents,

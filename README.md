@@ -27,10 +27,17 @@ Fábrica MLOps nativa em **Windows 11 + CUDA (`sm_86`)** alinhada ao **`ggml-org
    uv sync
    ```
 
-3. Valide o gate completo de qualidade (`ruff`, `mypy --strict` e `pytest` — `65 passed`):
+3. Valide o gate portátil de qualidade (sem GPU NVIDIA ou CIM do Windows):
    ```powershell
-   uv run poe check
+   uv sync --locked --group dev
+   uv run --no-sync poe check-portable
    ```
+
+4. Em um host Windows com CUDA e os requisitos de hardware acima, execute os testes reais:
+   ```powershell
+   uv run --no-sync poe check-hardware
+   ```
+   Use `uv run --no-sync poe check` para executar o gate completo, incluindo os testes de hardware. A CI executa apenas o gate portátil em Linux e Windows; isso não certifica uma execução de conversão ou quantização com GPU.
 
 ---
 
@@ -69,7 +76,7 @@ Gera e faz cache dos logits do modelo base (`BF16`/`F16`) em `data/interim/<nome
 ```powershell
 uv run gguf-mlops-factory eval-quality `
   --base-model data/interim/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-bf16.gguf `
-  --model outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf `
+  --model outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q8_0.gguf `
   --eval-file data/calibration/Qwen2.5-3B-Instruct_calibration.txt `
   --name Qwen2.5-3B-Instruct `
   --quant-type Q8_0 `
@@ -81,10 +88,20 @@ uv run gguf-mlops-factory eval-quality `
 Executa `llama-bench` com `-ngl -1 -fa on -ctk q8_0 -ctv q8_0` nas profundidades `-d 0`, `-d 4096` e `-d 16384` e registra `pp` e `tg` (tok/s) em `evals/benchmarks.json`:
 ```powershell
 uv run gguf-mlops-factory bench `
-  --model outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf `
+  --model outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q8_0.gguf `
   --name Qwen2.5-3B-Instruct `
   --quant-type Q8_0
 ```
+
+### Identidade de execução
+
+O comando `run` aceita `--revision` (branch, tag ou SHA completo do Hugging Face).
+Referências mutáveis são resolvidas para o SHA antes da aquisição, e o manifesto registra
+esse SHA. Os snapshots ficam em `data/upstream/v2/<repo-hash>/<revision>/` e os artefatos
+intermediários do pipeline em `data/runs/<slug>/<fingerprint>/`, sem reutilizar os diretórios
+legados de outras revisões. O bundle final permanece em `outputs/<slug>-release/`.
+Por enquanto, use slugs diferentes para publicar builds distintos, pois a publicação
+versionada por build ainda não está implementada.
 
 ### 6. Serving Inteligente em Modo Roteador (`serve`) — Papel 5
 Inicia o `llama-server.exe` em modo roteador com carregamento sob demanda (`--models-autoload`), despejo LRU por margem de VRAM (`--models-memory-margin 512`), porta automática (`--port 0`), contexto nativo (`-c 0`) protegido por auto-fit (`-fit on --fit-target 512 --fit-ctx 4096`), Flash Attention (`-fa on`), KV cache `q8_0` (`-ctk q8_0 -ctv q8_0`), slots unificados (`-np -1`), especulação `ngram-mod` e cache persistente em disco (`-cdisk data/prompt-cache --cache-disk-max-size 4096`):
@@ -93,7 +110,7 @@ uv run gguf-mlops-factory serve
 ```
 
 Opções úteis:
-- **Modelo específico:** `uv run gguf-mlops-factory serve -m outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf`
+- **Modelo específico:** `uv run gguf-mlops-factory serve -m outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q8_0.gguf`
 - **Modelos com camadas MTP nativas:** `uv run gguf-mlops-factory serve --spec-type draft-mtp,ngram-mod`
 - **Modelo draft externo:** `uv run gguf-mlops-factory serve -m modelo.gguf -md draft.gguf --draft-max 8 --draft-min 2`
 - **Limitar contexto manualmente:** `uv run gguf-mlops-factory serve -c 16384`
@@ -108,8 +125,8 @@ Opções úteis:
 - `src/gguf_mlops_factory/registry/`: Registry SQLite em WAL (`store.py`), catálogo de capacidades (`catalog.py`) e ingestão/migração (`ingestion.py`).
 - `src/gguf_mlops_factory/api/`: Control plane HTTP stdlib (`server.py`) com limite de payload/autenticação e gerenciador assíncrono limitado/cancelável (`jobs.py`).
 - `src/gguf_mlops_factory/evolution/`: Benchmark empírico (`llama-bench`) e destilação automática de lições para `evals/pending_rules.md`, `AGENTS.md` e `.github/skills/`.
-- `.github/workflows/ci.yml`: Gate de CI (`ruff check .`, `mypy src tests` e `pytest -m "not hardware"`).
-- `tests/`: Suíte de testes reais, unitários, segurança e confiabilidade (`pytest` — `65 passed`).
+- `.github/workflows/ci.yml`: Gate de CI portátil em Linux e Windows, com lockfile validado, lint, tipagem e testes sem hardware específico.
+- `tests/`: Suíte de testes unitários, integração, segurança e confiabilidade; testes de hardware real são marcados com `hardware`.
 
 
 ## Registry SQLite e Model Capability Catalog

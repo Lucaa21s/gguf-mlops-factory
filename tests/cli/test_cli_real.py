@@ -1,6 +1,8 @@
 import subprocess
 import sys
 
+import pytest
+
 
 def test_cli_help_real() -> None:
     proc = subprocess.run(
@@ -16,6 +18,7 @@ def test_cli_help_real() -> None:
     assert "serve" in proc.stdout
 
 
+@pytest.mark.hardware
 def test_cli_preflight_real() -> None:
     proc = subprocess.run(
         [sys.executable, "-m", "gguf_mlops_factory.main", "preflight", "--no-enforce-ram-guard"],
