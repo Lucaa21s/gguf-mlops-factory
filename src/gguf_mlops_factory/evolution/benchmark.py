@@ -92,7 +92,10 @@ def run_empirical_benchmark(
 
     adapter = LlamaCppAdapter()
     adapter.ensure_built()
+    toolchain_build = adapter.get_build_identity()
     raw_output = adapter.run_bench(model_gguf=model_gguf, depths=depths)
+    if adapter.get_build_identity() != toolchain_build:
+        raise PipelineError("Native toolchain changed during benchmarking.")
 
     try:
         records: list[dict[str, Any]] = json.loads(raw_output)
@@ -127,6 +130,7 @@ def run_empirical_benchmark(
             depth=depth,
             pp_tok_s=metrics["pp"],
             tg_tok_s=metrics["tg"],
+            llama_cpp_build_id=toolchain_build.build_id,
         )
         new_entries.append(entry)
 
@@ -146,7 +150,7 @@ def run_empirical_benchmark(
         driver_version = gpu_metrics["driver_version"]
     except (AdapterError, IndexError, ValueError):
         logger.warning("benchmark_gpu_telemetry_unavailable")
-    llama_cpp_commit = adapter.get_repo_commit()
+    llama_cpp_commit = toolchain_build.llama_cpp_commit
     if artifact_id is not None:
         for entry in new_entries:
             registry.add_benchmark(

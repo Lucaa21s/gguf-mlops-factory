@@ -8,6 +8,11 @@ import pytest
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
+from gguf_mlops_factory.core.contracts import (
+    ArtifactManifest,
+    NativeFileDigest,
+    ToolchainBuildIdentity,
+)
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.fs import compute_file_sha256
 from gguf_mlops_factory.features.orchestrator import (
@@ -15,9 +20,79 @@ from gguf_mlops_factory.features.orchestrator import (
     PipelineOrchestrator,
     compute_run_fingerprint,
 )
+from gguf_mlops_factory.features.publisher import package_and_publish
+from gguf_mlops_factory.features.quality import compute_eval_fingerprint
 
 MODEL_SHA = "a" * 40
 TOOLCHAIN_SHA = "c" * 40
+
+
+def _native_build() -> ToolchainBuildIdentity:
+    return ToolchainBuildIdentity(
+        llama_cpp_commit=TOOLCHAIN_SHA,
+        platform="test",
+        machine="test",
+        requested_generator="Ninja",
+        generator="Ninja",
+        cmake_definitions=(("CMAKE_CUDA_ARCHITECTURES", "86"),),
+        cmake_version="4.1.0",
+        cxx_compiler_id="GNU",
+        cxx_compiler_version="14.1",
+        cuda_compiler_id="NVIDIA",
+        cuda_compiler_version="12.8",
+        cmake_cache_sha256="1" * 64,
+        build_environment_sha256="2" * 64,
+        files=(NativeFileDigest(path="bin/llama-quantize", sha256="3" * 64, size_bytes=1),),
+    )
+
+
+def test_fingerprint_tracks_native_build_identity() -> None:
+    config = PipelineConfig(repo_id="org/model", model_slug="demo")
+    identity = _native_build()
+    changed = identity.model_copy(update={"cmake_cache_sha256": "4" * 64})
+    first = compute_run_fingerprint(
+        config, TOOLCHAIN_SHA, model_revision=MODEL_SHA, toolchain_build=identity
+    )
+    assert first != compute_run_fingerprint(
+        config, TOOLCHAIN_SHA, model_revision=MODEL_SHA, toolchain_build=changed
+    )
+    assert first != compute_run_fingerprint(config, TOOLCHAIN_SHA, model_revision=MODEL_SHA)
+    with pytest.raises(PipelineError, match="does not match"):
+        compute_run_fingerprint(
+            config, "d" * 40, model_revision=MODEL_SHA, toolchain_build=identity
+        )
+
+
+def test_eval_fingerprint_invalidates_logits_for_different_native_build(tmp_path: Path) -> None:
+    baseline = tmp_path / "baseline.gguf"
+    evaluation = tmp_path / "eval.txt"
+    baseline.write_bytes(b"GGUF")
+    evaluation.write_text("quality corpus", encoding="utf-8")
+    first = compute_eval_fingerprint(
+        baseline, evaluation, 512, None, toolchain_build_id="a" * 64
+    )
+    second = compute_eval_fingerprint(
+        baseline, evaluation, 512, None, toolchain_build_id="b" * 64
+    )
+    assert first != second
+    assert first != compute_eval_fingerprint(baseline, evaluation, 512, None)
+
+
+def test_manifest_records_verified_native_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+    artifact = tmp_path / "demo-Q8_0.gguf"
+    artifact.write_bytes(b"GGUF")
+    identity = _native_build()
+    bundle = package_and_publish("demo", [artifact], toolchain_build=identity)
+    manifest = ArtifactManifest.model_validate_json(
+        (bundle / "MANIFEST.json").read_text(encoding="utf-8")
+    )
+    assert manifest.toolchain_versions.llama_cpp_commit == TOOLCHAIN_SHA
+    assert manifest.toolchain_versions.llama_cpp_build_id == identity.build_id
+    assert manifest.toolchain_versions.llama_cpp_build == identity
+    assert manifest.toolchain_versions.cuda_arch == "86"
 
 
 def test_fingerprint_uses_effective_configuration(tmp_path: Path) -> None:
@@ -84,7 +159,9 @@ def test_pipeline_isolates_revisions_and_revalidates_cached_artifacts(
     monkeypatch.setattr("gguf_mlops_factory.adapters.hf_hub.snapshot_download", download)
     ensure_built = MagicMock(return_value=tmp_path / "toolchain")
     monkeypatch.setattr(LlamaCppAdapter, "ensure_built", ensure_built)
-    monkeypatch.setattr(LlamaCppAdapter, "get_repo_commit", lambda self: TOOLCHAIN_SHA)
+    identity = _native_build()
+    verify = MagicMock(return_value=identity)
+    monkeypatch.setattr(LlamaCppAdapter, "get_build_identity", verify)
 
     def convert(*, model_dir: Path, out_file: Path, **_kwargs: object) -> Path:
         out_file.write_bytes((model_dir / "model.safetensors").read_bytes())
@@ -115,6 +192,8 @@ def test_pipeline_isolates_revisions_and_revalidates_cached_artifacts(
     first_base = Path(first["base_gguf"])
     first_quant = publish.call_args.kwargs["artifacts"][0]
     assert first["model_revision"] == MODEL_SHA
+    assert first["llama_cpp_build_id"] == identity.build_id
+    assert publish.call_args.kwargs["toolchain_build"] == identity
     assert first["requested_model_revision"] == "main"
     assert publish.call_args.kwargs["model_revision"] == MODEL_SHA
     assert publish.call_args.kwargs["parent_artifacts"][0].sha256 == compute_file_sha256(first_base)
@@ -145,3 +224,14 @@ def test_pipeline_isolates_revisions_and_revalidates_cached_artifacts(
     assert second_base.read_bytes() == ("b" * 40).encode()
     assert first_quant.read_bytes() == MODEL_SHA.encode() + b"-quantized"
     assert converter.call_count == 3
+
+    # A new native build of the same source commit must not resume the previous run.
+    verify.return_value = identity.model_copy(update={"cmake_cache_sha256": "4" * 64})
+    orchestrator.run()
+    third = json.loads(orchestrator.state_file.read_text(encoding="utf-8"))
+    assert third["model_revision"] == second["model_revision"]
+    assert third["llama_cpp_commit"] == second["llama_cpp_commit"]
+    assert third["llama_cpp_build_id"] != second["llama_cpp_build_id"]
+    assert third["run_fingerprint"] != second["run_fingerprint"]
+    assert Path(third["base_gguf"]) != second_base
+    assert converter.call_count == 4

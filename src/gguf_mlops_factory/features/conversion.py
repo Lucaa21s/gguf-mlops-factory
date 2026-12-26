@@ -47,13 +47,17 @@ def convert_hf_to_gguf(
     options: ConversionOptions | None = None,
     *,
     workspace_dir: Path | None = None,
+    toolchain: LlamaCppAdapter | None = None,
 ) -> ConversionArtifacts:
     if not model_dir.exists() or not model_dir.is_dir():
         raise PipelineError(f"Upstream model directory not found: {model_dir}")
 
     opts = options if options is not None else ConversionOptions()
-    adapter = LlamaCppAdapter()
-    adapter.ensure_built()
+    adapter = toolchain if toolchain is not None else LlamaCppAdapter()
+    if toolchain is None:
+        adapter.ensure_built()
+    else:
+        adapter.get_build_identity()
 
     work_dir = (
         workspace_dir / "interim"

@@ -1,9 +1,10 @@
 import hashlib
 import json
 import re
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
@@ -30,6 +31,7 @@ class QualityEntry(TypedDict):
     same_top_p_pct: float | None
     status: str
     eval_fingerprint: str
+    llama_cpp_build_id: NotRequired[str]
 
 
 def _fast_file_digest(path: Path) -> str:
@@ -59,6 +61,8 @@ def compute_eval_fingerprint(
     eval_file: Path,
     ctx_size: int,
     chunks: int | None,
+    *,
+    toolchain_build_id: str | None = None,
 ) -> str:
     payload = "|".join(
         [
@@ -68,6 +72,8 @@ def compute_eval_fingerprint(
             f"chunks={chunks if chunks is not None else 'all'}",
         ]
     )
+    if toolchain_build_id is not None:
+        payload += f"|llama_cpp_build={toolchain_build_id}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
@@ -128,12 +134,14 @@ def evaluate_quant_quality(
 
     adapter = LlamaCppAdapter()
     adapter.ensure_built()
+    toolchain_build = adapter.get_build_identity()
 
     fingerprint = compute_eval_fingerprint(
         base_gguf=base_gguf,
         eval_file=eval_file,
         ctx_size=ctx_size,
         chunks=chunks,
+        toolchain_build_id=toolchain_build.build_id,
     )
     cache_dir = settings.data_dir / "interim" / model_name
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -146,13 +154,20 @@ def evaluate_quant_quality(
             eval_fingerprint=fingerprint,
             logits_file=str(logits_file),
         )
-        adapter.run_perplexity(
-            model_gguf=base_gguf,
-            eval_file=eval_file,
-            ctx_size=ctx_size,
-            save_all_logits=logits_file,
-            chunks=chunks,
-        )
+        temporary_logits = logits_file.with_name(f".{logits_file.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            adapter.run_perplexity(
+                model_gguf=base_gguf,
+                eval_file=eval_file,
+                ctx_size=ctx_size,
+                save_all_logits=temporary_logits,
+                chunks=chunks,
+            )
+            if adapter.get_build_identity() != toolchain_build:
+                raise PipelineError("Native toolchain changed during baseline evaluation.")
+            temporary_logits.replace(logits_file)
+        finally:
+            temporary_logits.unlink(missing_ok=True)
     else:
         logger.info(
             "quality_baseline_logits_cache_hit",
@@ -167,6 +182,8 @@ def evaluate_quant_quality(
         kl_divergence_base=logits_file,
         chunks=chunks,
     )
+    if adapter.get_build_identity() != toolchain_build:
+        raise PipelineError("Native toolchain changed during quantized evaluation.")
     ppl, mean_kld, same_top_p = parse_perplexity_output(raw_output)
     status = _classify_kld(mean_kld, warn_kld=warn_kld, max_kld=max_kld)
 
@@ -180,6 +197,7 @@ def evaluate_quant_quality(
         same_top_p_pct=same_top_p,
         status=status,
         eval_fingerprint=fingerprint,
+        llama_cpp_build_id=toolchain_build.build_id,
     )
 
     settings.evals_dir.mkdir(parents=True, exist_ok=True)
@@ -205,7 +223,8 @@ def evaluate_quant_quality(
                 "eval_file_sha256": _full_sha256(eval_file),
                 "context_size": ctx_size,
                 "chunks": chunks,
-                "llama_cpp_commit": adapter.get_repo_commit(),
+                "llama_cpp_commit": toolchain_build.llama_cpp_commit,
+                "llama_cpp_build_id": toolchain_build.build_id,
             },
         )
 

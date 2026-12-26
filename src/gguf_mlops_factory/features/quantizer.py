@@ -61,6 +61,7 @@ def quantize_model(
     recipe: QuantRecipe | None = None,
     *,
     workspace_dir: Path | None = None,
+    toolchain: LlamaCppAdapter | None = None,
 ) -> list[Path]:
     if not base_gguf.exists():
         raise PipelineError(f"Base GGUF file not found for quantization: {base_gguf}")
@@ -71,8 +72,11 @@ def quantize_model(
 
     targets = normalize_quant_types(quant_types)
 
-    adapter = LlamaCppAdapter()
-    adapter.ensure_built()
+    adapter = toolchain if toolchain is not None else LlamaCppAdapter()
+    if toolchain is None:
+        adapter.ensure_built()
+    else:
+        adapter.get_build_identity()
 
     out_dir = (
         workspace_dir / "quantized"

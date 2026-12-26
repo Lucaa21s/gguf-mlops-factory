@@ -14,6 +14,7 @@ from gguf_mlops_factory.core.contracts import (
     ArtifactManifest,
     ArtifactRole,
     ParentArtifactRef,
+    ToolchainBuildIdentity,
     ToolchainVersions,
     ValidationStatus,
 )
@@ -80,6 +81,7 @@ def _compute_build_params_hash(
     model_revision: str,
     run_fingerprint: str,
     file_hashes: dict[str, str],
+    toolchain_build_id: str | None = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -87,6 +89,7 @@ def _compute_build_params_hash(
             "model_revision": model_revision,
             "run_fingerprint": run_fingerprint,
             "files": dict(sorted(file_hashes.items())),
+            **({"llama_cpp_build_id": toolchain_build_id} if toolchain_build_id else {}),
         },
         sort_keys=True,
     )
@@ -105,6 +108,8 @@ def package_and_publish(
     llama_cpp_commit: str | None = None,
     parent_artifacts: list[ParentArtifactRef] | None = None,
     validation_status: ValidationStatus = "unvalidated",
+    *,
+    toolchain_build: ToolchainBuildIdentity | None = None,
 ) -> Path:
     try:
         model_slug = validate_slug(model_slug, label="model_slug")
@@ -112,6 +117,16 @@ def package_and_publish(
         raise PipelineError(str(exc)) from exc
     if not artifacts:
         raise PipelineError("No quantized GGUF artifacts provided for packaging.")
+
+    cuda_arch = settings.CUDA_ARCHITECTURES
+    if toolchain_build is not None:
+        if llama_cpp_commit is not None and llama_cpp_commit != toolchain_build.llama_cpp_commit:
+            raise PipelineError("Toolchain build identity does not match the llama.cpp revision.")
+        llama_cpp_commit = toolchain_build.llama_cpp_commit
+        recorded_arch = dict(toolchain_build.cmake_definitions).get("CMAKE_CUDA_ARCHITECTURES")
+        if not recorded_arch:
+            raise PipelineError("Toolchain build identity does not specify CUDA architectures.")
+        cuda_arch = recorded_arch
 
     bundle_dir = settings.outputs_dir / f"{model_slug}-release"
     bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -173,6 +188,7 @@ def package_and_publish(
         model_revision=model_revision,
         run_fingerprint=run_fingerprint,
         file_hashes=file_hashes,
+        toolchain_build_id=toolchain_build.build_id if toolchain_build is not None else None,
     )
     build_id = (
         f"build-{run_fingerprint}" if run_fingerprint != "unknown" else f"build-{params_hash[:12]}"
@@ -190,7 +206,9 @@ def package_and_publish(
         toolchain_versions=ToolchainVersions(
             llama_cpp_commit=llama_cpp_commit or "unknown",
             python_version=sys.version.split()[0],
-            cuda_arch=settings.CUDA_ARCHITECTURES,
+            cuda_arch=cuda_arch,
+            llama_cpp_build_id=toolchain_build.build_id if toolchain_build is not None else None,
+            llama_cpp_build=toolchain_build,
         ),
         validation_status=validation_status,
         files=tuple(file_records),

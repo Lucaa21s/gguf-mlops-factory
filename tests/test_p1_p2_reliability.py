@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from gguf_mlops_factory.adapters.llama_cpp import REQUIRED_BINARIES, LlamaCppAdapter
+from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.adapters.telemetry import SystemTelemetryAdapter
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.contracts import (
@@ -25,51 +25,6 @@ from gguf_mlops_factory.registry.ingestion import (
     _normalize_legacy_path,
     migrate_legacy_history,
 )
-
-
-def test_ensure_built_rebuilds_when_pin_commit_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
-    adapter = LlamaCppAdapter()
-    adapter.repo_dir.mkdir(parents=True)
-    bin_dir = adapter.build_dir / "bin"
-    bin_dir.mkdir(parents=True)
-    for name in REQUIRED_BINARIES:
-        (bin_dir / f"{name}.exe").write_bytes(b"")
-
-    monkeypatch.setattr(shutil, "which", lambda tool: f"/fake/{tool}")
-    monkeypatch.setattr(adapter, "get_repo_commit", lambda: "oldsha1234567890")
-    mock_run = MagicMock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
-    monkeypatch.setattr(subprocess, "run", mock_run)
-
-    adapter.ensure_built(pin_commit="newsha0987654321")
-
-    calls = [c.args[0] for c in mock_run.call_args_list]
-    assert any("fetch" in cmd for cmd in calls)
-    assert any("checkout" in cmd for cmd in calls)
-    assert any(cmd[0] == "cmake" and "-B" in cmd for cmd in calls)
-    assert any(cmd[0] == "cmake" and "--build" in cmd for cmd in calls)
-
-
-def test_ensure_built_skips_when_pin_commit_matches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
-    adapter = LlamaCppAdapter()
-    adapter.repo_dir.mkdir(parents=True)
-    bin_dir = adapter.build_dir / "bin"
-    bin_dir.mkdir(parents=True)
-    for name in REQUIRED_BINARIES:
-        (bin_dir / f"{name}.exe").write_bytes(b"")
-
-    monkeypatch.setattr(shutil, "which", lambda tool: f"/fake/{tool}")
-    monkeypatch.setattr(adapter, "get_repo_commit", lambda: "samesha1234567890")
-    mock_run = MagicMock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
-    monkeypatch.setattr(subprocess, "run", mock_run)
-
-    adapter.ensure_built(pin_commit="samesha")
-    mock_run.assert_not_called()
 
 
 def test_ensure_built_wraps_git_clone_errors(

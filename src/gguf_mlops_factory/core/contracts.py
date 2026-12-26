@@ -1,3 +1,5 @@
+import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -8,12 +10,52 @@ ValidationStatus = Literal["unvalidated", "pass", "warn", "fail"]
 EvalStatus = Literal["pass", "warn", "fail", "unknown"]
 
 
+class NativeFileDigest(BaseModel):
+    """A build-relative path and digest of a native runtime file."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    path: str
+    sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    size_bytes: int = Field(gt=0)
+
+
+class ToolchainBuildIdentity(BaseModel):
+    """Content-addressed local evidence for one completed llama.cpp build."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: Literal[1] = 1
+    llama_cpp_commit: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+    platform: str
+    machine: str
+    requested_generator: str | None
+    generator: str
+    configuration: Literal["Release"] = "Release"
+    cmake_definitions: tuple[tuple[str, str], ...]
+    cmake_version: str
+    cxx_compiler_id: str
+    cxx_compiler_version: str
+    cuda_compiler_id: str
+    cuda_compiler_version: str
+    cmake_cache_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    build_environment_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    files: tuple[NativeFileDigest, ...]
+
+    @property
+    def build_id(self) -> str:
+        payload = json.dumps(self.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 class ToolchainVersions(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     llama_cpp_commit: str = "unknown"
     python_version: str
     cuda_arch: str
+    llama_cpp_build_id: str | None = None
+    llama_cpp_build: ToolchainBuildIdentity | None = None
 
 
 class ParentArtifactRef(BaseModel):

@@ -27,6 +27,7 @@ def generate_imatrix(
     chunks: int | None = None,
     *,
     workspace_dir: Path | None = None,
+    toolchain: LlamaCppAdapter | None = None,
 ) -> Path:
     if not model_gguf.exists():
         raise PipelineError(f"Base GGUF file not found for imatrix: {model_gguf}")
@@ -46,8 +47,11 @@ def generate_imatrix(
     ext = "imatrix.gguf" if output_format == "gguf" else "imatrix"
     out_imatrix = out_dir / f"{model_slug}.{ext}"
 
-    adapter = LlamaCppAdapter()
-    adapter.ensure_built()
+    adapter = toolchain if toolchain is not None else LlamaCppAdapter()
+    if toolchain is None:
+        adapter.ensure_built()
+    else:
+        adapter.get_build_identity()
     result_path = adapter.compute_imatrix(
         model_gguf=model_gguf,
         calibration_file=calibration_file,
