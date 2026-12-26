@@ -8,7 +8,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from gguf_mlops_factory.api.jobs import JobManager
+from gguf_mlops_factory.api.job_store import JobStoreError
+from gguf_mlops_factory.api.jobs import JobConflictError, JobManager
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.contracts import RegistryQuery
 from gguf_mlops_factory.core.fs import (
@@ -103,9 +104,13 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         if path == "/health":
+            available = self.server.job_manager.storage_available()
             self._send_json(
-                HTTPStatus.OK,
-                {"status": "ok", "active_jobs": self.server.job_manager.active_count()},
+                HTTPStatus.OK if available else HTTPStatus.SERVICE_UNAVAILABLE,
+                {
+                    "status": "ok" if available else "degraded",
+                    "active_jobs": self.server.job_manager.active_count(),
+                },
             )
             return
 
@@ -201,21 +206,65 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
                     {"error": "'quant_types' must be a list of strings."},
                 )
                 return
-            job = self.server.job_manager.submit(
-                repo_id=safe_repo_id,
-                model_slug=safe_model_slug,
-                quant_types=quant_types,
-                outtype=str(body.get("outtype", "bf16")),
-                use_imatrix=bool(body.get("use_imatrix", True)),
-                external_corpus_path=safe_corpus_path,
-                enforce_ram_guard=bool(body.get("enforce_ram_guard", True)),
-            )
+            revision = body.get("revision", "main")
+            outtype = body.get("outtype", "bf16")
+            use_imatrix = body.get("use_imatrix", True)
+            enforce_ram_guard = body.get("enforce_ram_guard", True)
+            if not isinstance(revision, str) or not revision.strip():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid model revision."})
+                return
+            try:
+                if not isinstance(outtype, str):
+                    raise ValueError("Invalid conversion outtype.")
+                outtype = validate_slug(outtype.lower(), label="outtype")
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            if not isinstance(use_imatrix, bool) or not isinstance(enforce_ram_guard, bool):
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST, {"error": "Expected boolean build options."}
+                )
+                return
+            try:
+                job = self.server.job_manager.submit(
+                    repo_id=safe_repo_id,
+                    model_slug=safe_model_slug,
+                    quant_types=quant_types,
+                    outtype=outtype,
+                    use_imatrix=use_imatrix,
+                    external_corpus_path=safe_corpus_path,
+                    enforce_ram_guard=enforce_ram_guard,
+                    revision=revision,
+                )
+            except JobStoreError:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Job store unavailable."})
+                return
             self._send_json(HTTPStatus.ACCEPTED, job.to_dict())
+            return
+
+        if path.startswith("/jobs/") and path.endswith("/retry"):
+            job_id = path[len("/jobs/") : -len("/retry")]
+            try:
+                retried = self.server.job_manager.retry(job_id)
+            except JobConflictError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            except JobStoreError:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Job store unavailable."})
+                return
+            if retried is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Job not found: {job_id}"})
+                return
+            self._send_json(HTTPStatus.ACCEPTED, retried.to_dict())
             return
 
         if path.startswith("/jobs/") and path.endswith("/cancel"):
             job_id = path[len("/jobs/") : -len("/cancel")]
-            cancelled = self.server.job_manager.cancel(job_id)
+            try:
+                cancelled = self.server.job_manager.cancel(job_id)
+            except JobStoreError:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Job store unavailable."})
+                return
             if cancelled is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Job not found: {job_id}"})
                 return

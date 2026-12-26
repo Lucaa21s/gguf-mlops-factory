@@ -63,6 +63,8 @@ def test_control_plane_auth_catalog_and_async_build_job(tmp_path: Path) -> None:
 
     def fake_runner(job: BuildJob, cancel_event: threading.Event) -> str:
         assert not cancel_event.is_set()
+        if job.model_slug == "retry-test" and job.parent_job_id is None:
+            raise RuntimeError("simulated failure")
         return f"outputs/{job.model_slug}-release"
 
     jobs = JobManager(runner=fake_runner)
@@ -146,7 +148,40 @@ def test_control_plane_auth_catalog_and_async_build_job(tmp_path: Path) -> None:
         assert final["status"] == "succeeded"
         assert final["result_bundle_dir"] == "outputs/Qwen3-VL-8B-Instruct-release"
         assert len(final["events"]) >= 3
+        code, _ = _http_json(f"{base}/jobs/{job_id}/retry", method="POST", headers=auth)
+        assert code == 409
+
+        code, created_retry = _http_json(
+            f"{base}/builds", method="POST",
+            payload={"repo_id": "org/model", "model_slug": "retry-test", "revision": "v1"},
+            headers=auth,
+        )
+        assert code == 202
+        failed_id = created_retry["job_id"]
+        for _ in range(100):
+            _, failed = _http_json(f"{base}/jobs/{failed_id}", headers=auth)
+            if failed["status"] == "failed":
+                break
+            time.sleep(0.02)
+        assert failed["status"] == "failed"
+        code, retried = _http_json(f"{base}/jobs/{failed_id}/retry", method="POST", headers=auth)
+        assert code == 202
+        assert retried["parent_job_id"] == failed_id
+        assert retried["job_id"] != failed_id
+        assert retried["revision"] == "v1"
+        for _ in range(100):
+            _, recovered = _http_json(f"{base}/jobs/{retried['job_id']}", headers=auth)
+            if recovered["status"] == "succeeded":
+                break
+            time.sleep(0.02)
+        assert recovered["status"] == "succeeded"
+        code, _ = _http_json(
+            f"{base}/builds", method="POST", headers=auth,
+            payload={"repo_id": "org/model", "model_slug": "bad", "use_imatrix": "false"},
+        )
+        assert code == 400
     finally:
+        jobs.shutdown(wait=True)
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)

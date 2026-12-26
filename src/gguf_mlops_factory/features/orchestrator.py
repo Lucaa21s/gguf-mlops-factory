@@ -24,6 +24,7 @@ from gguf_mlops_factory.core.fs import (
     validate_repo_id,
     validate_slug,
 )
+from gguf_mlops_factory.core.locking import FileLease
 from gguf_mlops_factory.core.logging import logger
 from gguf_mlops_factory.features.acquisition import acquire_verified_model, resolve_model_revision
 from gguf_mlops_factory.features.calibration import (
@@ -167,6 +168,7 @@ class PipelineOrchestrator:
         try:
             safe_slug = validate_slug(config.model_slug, label="model_slug")
             safe_repo = validate_repo_id(config.repo_id)
+            safe_outtype = validate_slug(config.outtype.strip().lower(), label="outtype")
             if config.external_corpus_path is not None:
                 validate_contained_file(
                     config.external_corpus_path,
@@ -179,7 +181,7 @@ class PipelineOrchestrator:
             repo_id=safe_repo,
             model_slug=safe_slug,
             revision=config.revision,
-            outtype=config.outtype.strip().lower(),
+            outtype=safe_outtype,
             quant_types=normalize_quant_types(config.quant_types),
             use_imatrix=config.use_imatrix,
             external_corpus_path=config.external_corpus_path,
@@ -189,12 +191,14 @@ class PipelineOrchestrator:
         )
         self.state_file = settings.data_dir / "state" / f"{safe_slug}.json"
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        self._checkpoint_file: Path | None = None
 
-    def _load_state(self) -> dict[str, str]:
-        if not self.state_file.exists():
+    def _load_state(self, path: Path | None = None) -> dict[str, str]:
+        source = path if path is not None else self.state_file
+        if not source.exists():
             return {}
         try:
-            loaded = json.loads(self.state_file.read_text(encoding="utf-8"))
+            loaded = json.loads(source.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 return {str(k): str(v) for k, v in loaded.items()}
         except json.JSONDecodeError:
@@ -202,9 +206,22 @@ class PipelineOrchestrator:
         return {}
 
     def _save_state(self, state: dict[str, str]) -> None:
+        if self._checkpoint_file is not None:
+            atomic_write_json(self._checkpoint_file, state)
+        # Retain the existing per-slug state file as a last-run inspection view.
         atomic_write_json(self.state_file, state)
 
     def run(self, cancel_event: threading.Event | None = None) -> Path:
+        try:
+            lease = FileLease(settings.data_dir / "pipeline.lock")
+        except OSError as exc:
+            raise PipelineError(
+                "Another pipeline owns this factory or its lock is unavailable."
+            ) from exc
+        with lease:
+            return self._run_locked(cancel_event)
+
+    def _run_locked(self, cancel_event: threading.Event | None) -> Path:
         # Resolve the source and prepare the actual toolchain before identifying the run.
         _check_cancelled(cancel_event, "preflight")
         run_preflight(enforce_ram_guard=self.config.enforce_ram_guard)
@@ -247,7 +264,12 @@ class PipelineOrchestrator:
         )
         workspace = settings.data_dir / "runs" / self.config.model_slug / fingerprint
 
-        state = self._load_state()
+        self._checkpoint_file = workspace / "PIPELINE_STATE.json"
+        # Migrate an eligible legacy per-slug checkpoint only if the canonical
+        # fingerprint checkpoint does not exist. Corrupt canonical state is not reused.
+        state = self._load_state(
+            self._checkpoint_file if self._checkpoint_file.exists() else self.state_file
+        )
         previous_fp = state.get("run_fingerprint")
         if previous_fp != fingerprint or state.get("model_dir") != str(model_dir):
             if state:
@@ -259,6 +281,7 @@ class PipelineOrchestrator:
                 )
             state = {}
 
+        state.pop("bundle_dir", None)
         state.update(
             run_fingerprint=fingerprint,
             llama_cpp_commit=llama_commit,

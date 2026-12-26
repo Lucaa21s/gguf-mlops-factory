@@ -23,6 +23,7 @@ from gguf_mlops_factory.features.preflight import run_preflight
 from gguf_mlops_factory.features.quality import evaluate_quant_quality
 from gguf_mlops_factory.registry import ModelCapabilityCatalog, RegistryStore
 from gguf_mlops_factory.registry.ingestion import ingest_manifest, migrate_legacy_history
+from gguf_mlops_factory.registry.reconciliation import reconcile_releases
 
 app = typer.Typer(
     name="gguf-mlops-factory",
@@ -334,8 +335,9 @@ def cmd_serve_api(
     resolved_port = port if port is not None else settings.API_PORT
     resolved_key = api_key if api_key is not None else settings.API_KEY
     catalog = ModelCapabilityCatalog(_registry_store())
-    job_manager = JobManager()
+    job_manager: JobManager | None = None
     try:
+        job_manager = JobManager(database_path=settings.data_dir / "jobs.sqlite3")
         server = create_control_plane_server(
             catalog=catalog,
             job_manager=job_manager,
@@ -343,7 +345,9 @@ def cmd_serve_api(
             port=resolved_port,
             api_key=resolved_key,
         )
-    except (OSError, ValueError) as exc:
+    except (AppError, OSError, ValueError) as exc:
+        if job_manager is not None:
+            job_manager.shutdown(wait=False)
         console.print(f"[bold red]Control Plane Failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 
@@ -357,6 +361,7 @@ def cmd_serve_api(
         console.print("\n[yellow]Control plane stopped.[/yellow]")
     finally:
         server.server_close()
+        job_manager.shutdown(wait=False)
 
 
 @app.command("eval-quality")
@@ -434,6 +439,24 @@ def cmd_registry_import_manifest(
         )
     except (AppError, OSError, ValueError) as exc:
         console.print(f"[bold red]Manifest import failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@registry_app.command("reconcile-releases")
+def cmd_registry_reconcile_releases(
+    repair: Annotated[
+        bool, typer.Option(
+            "--repair", help="Register verified missing evidence; never delete files."
+        )
+    ] = False,
+) -> None:
+    try:
+        results = reconcile_releases(settings.outputs_dir, _registry_store(), repair=repair)
+        console.print_json(json.dumps(results))
+        if any(row["status"] not in {"registered", "repaired"} for row in results):
+            raise typer.Exit(code=1)
+    except (AppError, OSError, ValueError) as exc:
+        console.print(f"[bold red]Release reconciliation failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 
 
