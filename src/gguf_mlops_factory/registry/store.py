@@ -6,7 +6,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from gguf_mlops_factory.core.contracts import (
     ArtifactManifest,
@@ -206,6 +206,17 @@ class RegistryStore:
                 connection.execute("PRAGMA user_version = 4")
 
     def register_manifest(self, manifest: ArtifactManifest) -> None:
+        self._register_manifest(manifest, dry_run=False)
+
+    def inspect_manifest(
+        self, manifest: ArtifactManifest
+    ) -> Literal["registered", "incomplete", "unregistered"]:
+        """Compare normalized registry rows and full evidence without changing them."""
+        return self._register_manifest(manifest, dry_run=True)
+
+    def _register_manifest(
+        self, manifest: ArtifactManifest, *, dry_run: bool
+    ) -> Literal["registered", "incomplete", "unregistered"]:
         manifest = ArtifactManifest.model_validate(manifest.model_dump())
         manifest_json = _canonical_manifest_json(manifest)
         fields = (
@@ -236,7 +247,7 @@ class RegistryStore:
         ):
             raise ValueError("Manifest contains duplicate parent or artifact records.")
         with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
             existing = connection.execute(
                 "SELECT * FROM builds WHERE build_id=?", (manifest.build_id,)
             ).fetchone()
@@ -266,11 +277,19 @@ class RegistryStore:
                         f"Build '{manifest.build_id}' is already bound to different content."
                     )
                 if existing["manifest_json"] is None:
+                    if dry_run:
+                        return "incomplete"
                     connection.execute(
                         "UPDATE builds SET manifest_json=? WHERE build_id=?",
                         (manifest_json, manifest.build_id),
                     )
-                return
+                return "registered"
+            if connection.execute(
+                "SELECT 1 FROM builds WHERE manifest_id=?", (manifest.manifest_id,)
+            ).fetchone() is not None:
+                raise ValueError("Manifest is already bound to a different build.")
+            if dry_run:
+                return "unregistered"
             connection.execute(
                 """
                 INSERT INTO models(model_id, architecture)
@@ -329,6 +348,7 @@ class RegistryStore:
                         item.delivery_mode,
                     ),
                 )
+        return "registered"
 
     def get_manifest(self, build_id: str) -> ArtifactManifest | None:
         """Return complete recorded evidence, never fabricate missing legacy provenance."""
@@ -342,6 +362,23 @@ class RegistryStore:
         if manifest.build_id != build_id:
             raise ValueError("Stored manifest does not match its build identifier.")
         return manifest
+
+    def list_manifest_evidence(self) -> list[tuple[str, ArtifactManifest | None]]:
+        """Return a consistent snapshot of registered build identities and manifest evidence."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT build_id, manifest_json FROM builds ORDER BY build_id"
+            ).fetchall()
+        results = []
+        for row in rows:
+            manifest = (
+                ArtifactManifest.model_validate_json(row["manifest_json"])
+                if row["manifest_json"] is not None else None
+            )
+            if manifest is not None and manifest.build_id != row["build_id"]:
+                raise ValueError("Stored manifest does not match its build identifier.")
+            results.append((str(row["build_id"]), manifest))
+        return results
 
     def upsert_capability(self, capability: ModelCapability) -> None:
         capability = ModelCapability.model_validate(capability.model_dump())
