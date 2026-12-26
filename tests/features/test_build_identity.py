@@ -1,3 +1,4 @@
+import hashlib
 import json
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -5,9 +6,15 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.adapters.telemetry import SystemTelemetryAdapter
+from gguf_mlops_factory.adapters.upstream_integrity import (
+    VerifiedSnapshot,
+    parse_hub_files,
+    verify_downloaded_snapshot,
+)
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.contracts import (
     ArtifactManifest,
@@ -15,8 +22,9 @@ from gguf_mlops_factory.core.contracts import (
     ImatrixRecipe,
     NativeFileDigest,
     ToolchainBuildIdentity,
+    UpstreamSnapshotIdentity,
 )
-from gguf_mlops_factory.core.exceptions import PipelineError
+from gguf_mlops_factory.core.exceptions import AdapterError, PipelineError
 from gguf_mlops_factory.core.fs import compute_file_sha256
 from gguf_mlops_factory.features.calibration import (
     materialize_calibration_corpus,
@@ -33,6 +41,30 @@ from gguf_mlops_factory.features.quality import compute_eval_fingerprint
 
 MODEL_SHA = "a" * 40
 TOOLCHAIN_SHA = "c" * 40
+
+
+def _snapshot_sibling(path: str, content: bytes, *, lfs: bool = False) -> SimpleNamespace:
+    git_hash = hashlib.sha1(f"blob {len(content)}\0".encode() + content, usedforsecurity=False)
+    return SimpleNamespace(
+        rfilename=path,
+        size=len(content),
+        blob_id=git_hash.hexdigest(),
+        lfs=SimpleNamespace(size=len(content), sha256=hashlib.sha256(content).hexdigest())
+        if lfs else None,
+    )
+
+
+def _verified_fixture_snapshot(model_dir: Path) -> VerifiedSnapshot:
+    siblings = [
+        _snapshot_sibling(path.relative_to(model_dir).as_posix(), path.read_bytes())
+        for path in model_dir.rglob("*") if path.is_file()
+    ]
+    return VerifiedSnapshot(
+        directory=model_dir,
+        identity=verify_downloaded_snapshot(
+            model_dir, "org/model", MODEL_SHA, parse_hub_files(siblings)
+        ),
+    )
 
 
 def _native_build() -> ToolchainBuildIdentity:
@@ -155,7 +187,22 @@ def test_pipeline_isolates_revisions_and_revalidates_cached_artifacts(
     monkeypatch.setattr(
         "gguf_mlops_factory.features.orchestrator.run_preflight", MagicMock()
     )
-    model_info = MagicMock(return_value=SimpleNamespace(sha=MODEL_SHA))
+    current_revision = [MODEL_SHA]
+
+    def model_metadata(
+        *, revision: str, files_metadata: bool = False, **_kwargs: object
+    ) -> SimpleNamespace:
+        if not files_metadata:
+            return SimpleNamespace(sha=current_revision[0])
+        return SimpleNamespace(
+            sha=revision,
+            siblings=[
+                _snapshot_sibling("config.json", b"{}"),
+                _snapshot_sibling("model.safetensors", revision.encode(), lfs=True),
+            ],
+        )
+
+    model_info = MagicMock(side_effect=model_metadata)
     monkeypatch.setattr("huggingface_hub.HfApi.model_info", model_info)
 
     def download_snapshot(*, local_dir: Path, revision: str, **_kwargs: object) -> str:
@@ -209,6 +256,11 @@ def test_pipeline_isolates_revisions_and_revalidates_cached_artifacts(
     assert first["llama_cpp_build_id"] == identity.build_id
     assert publish.call_args.kwargs["toolchain_build"] == identity
     assert first["requested_model_revision"] == "main"
+    snapshot = UpstreamSnapshotIdentity.model_validate_json(first["upstream_snapshot"])
+    assert snapshot.snapshot_id == first["upstream_snapshot_id"]
+    assert snapshot.repo_id == "org/model"
+    assert snapshot.revision == MODEL_SHA
+    assert publish.call_args.kwargs["upstream_snapshot"] == snapshot
     assert publish.call_args.kwargs["model_revision"] == MODEL_SHA
     assert publish.call_args.kwargs["parent_artifacts"][0].sha256 == compute_file_sha256(first_base)
     assert ensure_built.call_args_list[0].kwargs["pin_commit"] == TOOLCHAIN_SHA
@@ -224,7 +276,7 @@ def test_pipeline_isolates_revisions_and_revalidates_cached_artifacts(
     assert publish.call_args.kwargs["artifacts"][0] != first_quant
     assert first_base.read_bytes() == MODEL_SHA.encode()
 
-    model_info.return_value = SimpleNamespace(sha="b" * 40)
+    current_revision[0] = "b" * 40
     orchestrator.run()
     second = json.loads(orchestrator.state_file.read_text(encoding="utf-8"))
     second_base = Path(second["base_gguf"])
@@ -389,7 +441,8 @@ def calibrated_pipeline(
         MagicMock(return_value=MODEL_SHA),
     )
     monkeypatch.setattr(
-        "gguf_mlops_factory.features.orchestrator.acquire_model", MagicMock(return_value=model_dir)
+        "gguf_mlops_factory.features.orchestrator.acquire_verified_model",
+        MagicMock(side_effect=lambda **_kwargs: _verified_fixture_snapshot(model_dir)),
     )
     monkeypatch.setattr(LlamaCppAdapter, "ensure_built", MagicMock())
     monkeypatch.setattr(
@@ -571,3 +624,100 @@ def test_manifest_persists_calibration_identity(
         package_and_publish("demo", [artifact], calibration=changed)
     legacy = manifest.model_dump(exclude={"calibration"})
     assert ArtifactManifest.model_validate(legacy).calibration is None
+
+
+
+def test_fingerprint_binds_verified_upstream_snapshot(tmp_path: Path) -> None:
+    config = PipelineConfig(repo_id="org/model", model_slug="demo", use_imatrix=False)
+    source = tmp_path / "config.json"
+    source.write_bytes(b"first")
+    first = _verified_fixture_snapshot(tmp_path).identity
+    source.write_bytes(b"other")
+    second = _verified_fixture_snapshot(tmp_path).identity
+    fp = compute_run_fingerprint(
+        config, TOOLCHAIN_SHA, model_revision=MODEL_SHA, upstream_snapshot=first
+    )
+    assert fp != compute_run_fingerprint(
+        config, TOOLCHAIN_SHA, model_revision=MODEL_SHA, upstream_snapshot=second
+    )
+    assert fp != compute_run_fingerprint(config, TOOLCHAIN_SHA, model_revision=MODEL_SHA)
+    with pytest.raises(PipelineError, match="does not match"):
+        compute_run_fingerprint(
+            config, TOOLCHAIN_SHA, model_revision="b" * 40, upstream_snapshot=first
+        )
+    with pytest.raises(PipelineError, match="does not match"):
+        compute_run_fingerprint(
+            replace(config, repo_id="another/model"), TOOLCHAIN_SHA,
+            model_revision=MODEL_SHA, upstream_snapshot=first,
+        )
+
+
+def test_pipeline_rejects_mutated_upstream_before_recording_conversion(
+    calibrated_pipeline: CalibrationPipeline,
+) -> None:
+    run = calibrated_pipeline
+
+    def change_source(*, out_file: Path, **_kwargs: object) -> Path:
+        (run.model_dir / "config.json").write_bytes(b'{"hidden_size":256}')
+        out_file.write_bytes(b"GGUF")
+        return out_file
+
+    run.converter.side_effect = change_source
+    with pytest.raises(AdapterError, match="changed after acquisition"):
+        run.orchestrator.run()
+    assert "base_gguf" not in run.state()
+    run.imatrix.assert_not_called()
+    run.quantizer.assert_not_called()
+    run.publish.assert_not_called()
+
+
+def test_pipeline_rechecks_upstream_before_publication(
+    calibrated_pipeline: CalibrationPipeline,
+) -> None:
+    run = calibrated_pipeline
+
+    def change_source(*, output_gguf: Path, **_kwargs: object) -> Path:
+        (run.model_dir / "config.json").write_bytes(b'{"hidden_size":256}')
+        output_gguf.write_bytes(b"GGUF")
+        return output_gguf
+
+    run.quantizer.side_effect = change_source
+    with pytest.raises(AdapterError, match="changed after acquisition"):
+        run.orchestrator.run()
+    run.publish.assert_not_called()
+
+
+def test_manifest_carries_verified_upstream_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+    model_dir = tmp_path / "source"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_bytes(b"{}")
+    first = _verified_fixture_snapshot(model_dir).identity
+    artifact = tmp_path / "demo-Q4_K_M.gguf"
+    artifact.write_bytes(b"GGUF")
+    bundle = package_and_publish("demo", [artifact], upstream_snapshot=first)
+    manifest = ArtifactManifest.model_validate_json(
+        (bundle / "MANIFEST.json").read_text(encoding="utf-8")
+    )
+    assert manifest.model_id == first.repo_id
+    assert manifest.model_revision == first.revision
+    assert manifest.upstream_snapshot == first
+    assert manifest.upstream_snapshot_id == first.snapshot_id
+    legacy = manifest.model_dump(exclude={"upstream_snapshot", "upstream_snapshot_id"})
+    assert ArtifactManifest.model_validate(legacy).upstream_snapshot is None
+    tampered = manifest.model_dump()
+    tampered["upstream_snapshot_id"] = "0" * 64
+    with pytest.raises(ValidationError, match="evidence does not match"):
+        ArtifactManifest.model_validate(tampered)
+
+    with pytest.raises(PipelineError, match="does not match"):
+        package_and_publish(
+            "mismatch", [artifact], repo_id="wrong/model", upstream_snapshot=first
+        )
+    assert not (settings.outputs_dir / "mismatch-release").exists()
+    (model_dir / "config.json").write_bytes(b"changed")
+    second = _verified_fixture_snapshot(model_dir).identity
+    with pytest.raises(PipelineError, match="immutable MANIFEST"):
+        package_and_publish("demo", [artifact], upstream_snapshot=second)

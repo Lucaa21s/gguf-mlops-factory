@@ -17,6 +17,7 @@ from gguf_mlops_factory.core.contracts import (
     ParentArtifactRef,
     ToolchainBuildIdentity,
     ToolchainVersions,
+    UpstreamSnapshotIdentity,
     ValidationStatus,
 )
 from gguf_mlops_factory.core.exceptions import PipelineError
@@ -84,6 +85,7 @@ def _compute_build_params_hash(
     file_hashes: dict[str, str],
     toolchain_build_id: str | None = None,
     calibration: CalibrationIdentity | None = None,
+    upstream_snapshot_id: str | None = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -93,6 +95,7 @@ def _compute_build_params_hash(
             "files": dict(sorted(file_hashes.items())),
             **({"llama_cpp_build_id": toolchain_build_id} if toolchain_build_id else {}),
             **({"calibration": calibration.model_dump(mode="json")} if calibration else {}),
+            **({"upstream_snapshot_id": upstream_snapshot_id} if upstream_snapshot_id else {}),
         },
         sort_keys=True,
     )
@@ -114,6 +117,7 @@ def package_and_publish(
     *,
     toolchain_build: ToolchainBuildIdentity | None = None,
     calibration: CalibrationIdentity | None = None,
+    upstream_snapshot: UpstreamSnapshotIdentity | None = None,
 ) -> Path:
     try:
         model_slug = validate_slug(model_slug, label="model_slug")
@@ -121,6 +125,17 @@ def package_and_publish(
         raise PipelineError(str(exc)) from exc
     if not artifacts:
         raise PipelineError("No quantized GGUF artifacts provided for packaging.")
+
+    if upstream_snapshot is not None:
+        if (
+            (repo_id is not None and repo_id != upstream_snapshot.repo_id)
+            or (model_revision != "unknown" and model_revision != upstream_snapshot.revision)
+        ):
+            raise PipelineError(
+                "Upstream snapshot identity does not match the repository or revision."
+            )
+        repo_id = upstream_snapshot.repo_id
+        model_revision = upstream_snapshot.revision
 
     cuda_arch = settings.CUDA_ARCHITECTURES
     if toolchain_build is not None:
@@ -194,6 +209,7 @@ def package_and_publish(
         file_hashes=file_hashes,
         toolchain_build_id=toolchain_build.build_id if toolchain_build is not None else None,
         calibration=calibration,
+        upstream_snapshot_id=upstream_snapshot.snapshot_id if upstream_snapshot else None,
     )
     build_id = (
         f"build-{run_fingerprint}" if run_fingerprint != "unknown" else f"build-{params_hash[:12]}"
@@ -217,6 +233,8 @@ def package_and_publish(
         ),
         validation_status=validation_status,
         calibration=calibration,
+        upstream_snapshot_id=upstream_snapshot.snapshot_id if upstream_snapshot else None,
+        upstream_snapshot=upstream_snapshot,
         files=tuple(file_records),
     )
 
