@@ -96,6 +96,18 @@ def atomic_write_text(target_path: Path, content: str, encoding: str = "utf-8") 
         raise
 
 
+def atomic_write_bytes(target_path: Path, content: bytes) -> None:
+    """Atomically write exact bytes without platform-specific newline translation."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp_path.write_bytes(content)
+        os.replace(tmp_path, target_path)
+    except OSError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def atomic_write_json(target_path: Path, payload: Any, indent: int = 2) -> None:
     """Atomically serialize JSON payload to target_path."""
     atomic_write_text(target_path, json.dumps(payload, indent=indent), encoding="utf-8")

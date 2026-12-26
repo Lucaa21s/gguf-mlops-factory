@@ -1,5 +1,5 @@
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -7,14 +7,22 @@ from unittest.mock import MagicMock
 import pytest
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
+from gguf_mlops_factory.adapters.telemetry import SystemTelemetryAdapter
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.contracts import (
     ArtifactManifest,
+    CalibrationIdentity,
+    ImatrixRecipe,
     NativeFileDigest,
     ToolchainBuildIdentity,
 )
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.fs import compute_file_sha256
+from gguf_mlops_factory.features.calibration import (
+    materialize_calibration_corpus,
+    prepare_calibration_corpus,
+)
+from gguf_mlops_factory.features.imatrix import select_imatrix_recipe
 from gguf_mlops_factory.features.orchestrator import (
     PipelineConfig,
     PipelineOrchestrator,
@@ -179,6 +187,10 @@ def test_pipeline_isolates_revisions_and_revalidates_cached_artifacts(
     publish = MagicMock(return_value=tmp_path / "release")
     monkeypatch.setattr("gguf_mlops_factory.features.orchestrator.package_and_publish", publish)
 
+    select = MagicMock(side_effect=AssertionError("Imatrix must be disabled."))
+    monkeypatch.setattr(
+        "gguf_mlops_factory.features.orchestrator.select_imatrix_recipe", select
+    )
     orchestrator = PipelineOrchestrator(
         PipelineConfig(
             repo_id="org/model",
@@ -192,6 +204,8 @@ def test_pipeline_isolates_revisions_and_revalidates_cached_artifacts(
     first_base = Path(first["base_gguf"])
     first_quant = publish.call_args.kwargs["artifacts"][0]
     assert first["model_revision"] == MODEL_SHA
+    assert "calibration_identity" not in first
+    assert publish.call_args.kwargs["calibration"] is None
     assert first["llama_cpp_build_id"] == identity.build_id
     assert publish.call_args.kwargs["toolchain_build"] == identity
     assert first["requested_model_revision"] == "main"
@@ -235,3 +249,324 @@ def test_pipeline_isolates_revisions_and_revalidates_cached_artifacts(
     assert third["run_fingerprint"] != second["run_fingerprint"]
     assert Path(third["base_gguf"]) != second_base
     assert converter.call_count == 4
+
+
+
+@pytest.mark.parametrize(
+    ("free_vram_mb", "ctx_size", "n_gpu_layers"),
+    [(5999, 256, 32), (6000, 512, 64), (9999, 512, 64), (10000, 1024, 99)],
+)
+def test_recipe_selects_effective_vram_tier(
+    monkeypatch: pytest.MonkeyPatch, free_vram_mb: int, ctx_size: int, n_gpu_layers: int
+) -> None:
+    telemetry = MagicMock(return_value=({"free_vram_mb": free_vram_mb}, {}))
+    monkeypatch.setattr(SystemTelemetryAdapter, "verify_headroom", telemetry)
+    monkeypatch.setattr(settings, "CPU_THREADS", 7)
+    recipe = select_imatrix_recipe(probe_chunks=10)
+    assert recipe == ImatrixRecipe(ctx_size=ctx_size, n_gpu_layers=n_gpu_layers, cpu_threads=7)
+    telemetry.assert_called_once_with(enforce_ram_guard=False)
+
+
+def test_corpus_preserves_external_bytes_and_synthetic_is_content_addressed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    source = tmp_path / "external.txt"
+    content = "calibration corpus\r\nUnicode: café\n".encode("utf-8")
+    source.write_bytes(content)
+    captured = prepare_calibration_corpus(model_dir, external_corpus_path=source)
+    assert captured.source == "external"
+    assert captured.sha256 == compute_file_sha256(source)
+    source.write_bytes(b"changed after capture")
+    output = materialize_calibration_corpus(captured, "demo")
+    assert output.read_bytes() == content
+
+    config_file = model_dir / "config.json"
+    config_file.write_text('{"hidden_size":128}', encoding="utf-8")
+    first = prepare_calibration_corpus(model_dir)
+    assert first.source == "synthetic"
+    assert first == prepare_calibration_corpus(model_dir)
+    assert b"\r\n" not in first.content
+    config_file.write_text('{"hidden_size":256}', encoding="utf-8")
+    assert prepare_calibration_corpus(model_dir).sha256 != first.sha256
+
+
+@pytest.mark.parametrize("content", [b"", b" \r\n", b"\xff"])
+def test_invalid_external_corpus_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> None:
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+    source = tmp_path / "corpus.txt"
+    source.write_bytes(content)
+    with pytest.raises(PipelineError, match="calibration corpus"):
+        prepare_calibration_corpus(tmp_path, external_corpus_path=source)
+
+
+def test_fingerprint_tracks_corpus_and_effective_recipe() -> None:
+    config = PipelineConfig(repo_id="org/model", model_slug="demo")
+    identity = CalibrationIdentity(
+        corpus_source="synthetic",
+        corpus_sha256="a" * 64,
+        corpus_size_bytes=100,
+        imatrix_recipe=ImatrixRecipe(ctx_size=512, n_gpu_layers=64, cpu_threads=14),
+    )
+
+    def fingerprint(calibration: CalibrationIdentity) -> str:
+        return compute_run_fingerprint(
+            config, TOOLCHAIN_SHA, model_revision=MODEL_SHA,
+            toolchain_build=_native_build(), calibration=calibration,
+        )
+
+    original = fingerprint(identity)
+    assert original != fingerprint(identity.model_copy(update={"corpus_sha256": "b" * 64}))
+    for update in [
+        {"ctx_size": 1024}, {"n_gpu_layers": 32}, {"cpu_threads": 8},
+        {"parse_special": False}, {"dkl_probe": True}, {"output_format": "dat"},
+        {"chunks": 10}, {"no_ppl": True},
+    ]:
+        changed_recipe = identity.imatrix_recipe.model_copy(update=update)
+        changed = identity.model_copy(update={"imatrix_recipe": changed_recipe})
+        assert original != fingerprint(changed)
+    with pytest.raises(PipelineError, match="disabled imatrix"):
+        compute_run_fingerprint(
+            replace(config, use_imatrix=False), TOOLCHAIN_SHA,
+            model_revision=MODEL_SHA, calibration=identity,
+        )
+
+
+def test_external_corpus_change_between_capture_and_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+    source = tmp_path / "corpus.txt"
+    source.write_bytes(b"original")
+    corpus = prepare_calibration_corpus(tmp_path, external_corpus_path=source)
+    identity = CalibrationIdentity(
+        corpus_source=corpus.source, corpus_sha256=corpus.sha256,
+        corpus_size_bytes=len(corpus.content),
+        imatrix_recipe=ImatrixRecipe(ctx_size=512, n_gpu_layers=64, cpu_threads=14),
+    )
+    source.write_bytes(b"changed")
+    config = PipelineConfig(repo_id="org/model", model_slug="demo", external_corpus_path=source)
+    with pytest.raises(PipelineError, match="changed after input capture"):
+        compute_run_fingerprint(
+            config, TOOLCHAIN_SHA, model_revision=MODEL_SHA, calibration=identity
+        )
+
+
+@dataclass
+class CalibrationPipeline:
+    orchestrator: PipelineOrchestrator
+    model_dir: Path
+    source: Path
+    telemetry: MagicMock
+    converter: MagicMock
+    imatrix: MagicMock
+    quantizer: MagicMock
+    publish: MagicMock
+
+    def state(self) -> dict[str, str]:
+        return self.orchestrator._load_state()
+
+
+@pytest.fixture
+def calibrated_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> CalibrationPipeline:
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+    monkeypatch.setattr(settings, "CPU_THREADS", 7)
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"hidden_size":128}', encoding="utf-8")
+    source = tmp_path / "corpus.txt"
+    source.write_bytes(b"external calibration\r\n")
+    monkeypatch.setattr("gguf_mlops_factory.features.orchestrator.run_preflight", MagicMock())
+    monkeypatch.setattr(
+        "gguf_mlops_factory.features.orchestrator.resolve_model_revision",
+        MagicMock(return_value=MODEL_SHA),
+    )
+    monkeypatch.setattr(
+        "gguf_mlops_factory.features.orchestrator.acquire_model", MagicMock(return_value=model_dir)
+    )
+    monkeypatch.setattr(LlamaCppAdapter, "ensure_built", MagicMock())
+    monkeypatch.setattr(
+        LlamaCppAdapter, "get_build_identity", MagicMock(return_value=_native_build())
+    )
+    telemetry = MagicMock(return_value=({"free_vram_mb": 11000}, {}))
+    monkeypatch.setattr(SystemTelemetryAdapter, "verify_headroom", telemetry)
+
+    def convert(*, out_file: Path, **_kwargs: object) -> Path:
+        out_file.write_bytes(b"GGUF")
+        return out_file
+
+    def imatrix(*, out_imatrix: Path, calibration_file: Path, **_kwargs: object) -> Path:
+        out_imatrix.write_bytes(b"imatrix:" + calibration_file.read_bytes())
+        return out_imatrix
+
+    def quantize(*, output_gguf: Path, imatrix_path: Path, **_kwargs: object) -> Path:
+        output_gguf.write_bytes(b"GGUF:" + imatrix_path.read_bytes())
+        return output_gguf
+
+    converter = MagicMock(side_effect=convert)
+    imatrix_mock = MagicMock(side_effect=imatrix)
+    quantizer = MagicMock(side_effect=quantize)
+    publish = MagicMock(return_value=tmp_path / "release")
+    monkeypatch.setattr(LlamaCppAdapter, "convert_to_gguf", converter)
+    monkeypatch.setattr(LlamaCppAdapter, "compute_imatrix", imatrix_mock)
+    monkeypatch.setattr(LlamaCppAdapter, "quantize", quantizer)
+    monkeypatch.setattr("gguf_mlops_factory.features.orchestrator.package_and_publish", publish)
+    orchestrator = PipelineOrchestrator(
+        PipelineConfig(
+            repo_id="org/model", model_slug="demo", quant_types=["Q4_K_M"],
+            external_corpus_path=source,
+        )
+    )
+    return CalibrationPipeline(
+        orchestrator, model_dir, source, telemetry, converter, imatrix_mock, quantizer, publish
+    )
+
+
+def test_pipeline_freezes_recipe_and_invalidates_only_on_effective_change(
+    calibrated_pipeline: CalibrationPipeline,
+) -> None:
+    run = calibrated_pipeline
+    run.orchestrator.run()
+    state = run.state()
+    calibration = CalibrationIdentity.model_validate_json(state["calibration_identity"])
+    recipe = calibration.imatrix_recipe
+    assert recipe.ctx_size == 1024
+    assert recipe.n_gpu_layers == 99
+    assert recipe.cpu_threads == 7
+    assert calibration.corpus_sha256 == compute_file_sha256(run.source)
+    assert Path(state["calibration_corpus"]).read_bytes() == run.source.read_bytes()
+    assert run.imatrix.call_args.kwargs["ctx_size"] == recipe.ctx_size
+    assert run.imatrix.call_args.kwargs["n_gpu_layers"] == recipe.n_gpu_layers
+    assert run.imatrix.call_args.kwargs["cpu_threads"] == recipe.cpu_threads
+    assert run.imatrix.call_args.kwargs["parse_special"] is recipe.parse_special
+    assert run.publish.call_args.kwargs["calibration"] == calibration
+    run.telemetry.assert_called_once_with(enforce_ram_guard=False)
+
+    run.telemetry.return_value = ({"free_vram_mb": 10000}, {})
+    run.orchestrator.run()
+    assert run.state()["run_fingerprint"] == state["run_fingerprint"]
+    assert run.imatrix.call_count == run.quantizer.call_count == 1
+
+    run.telemetry.return_value = ({"free_vram_mb": 9999}, {})
+    run.orchestrator.run()
+    new_state = run.state()
+    assert new_state["run_fingerprint"] != state["run_fingerprint"]
+    assert new_state["imatrix_path"] != state["imatrix_path"]
+    assert run.imatrix.call_count == run.quantizer.call_count == 2
+    assert run.imatrix.call_args.kwargs["ctx_size"] == 512
+    assert run.imatrix.call_args.kwargs["n_gpu_layers"] == 64
+    assert run.telemetry.call_count == 3
+
+
+def test_pipeline_rebuilds_corrupted_corpus_and_dependent_artifacts(
+    calibrated_pipeline: CalibrationPipeline,
+) -> None:
+    run = calibrated_pipeline
+    run.orchestrator.run()
+    first = run.state()
+    Path(first["calibration_corpus"]).write_bytes(b"corrupted")
+    run.orchestrator.run()
+    second = run.state()
+    assert second["run_fingerprint"] == first["run_fingerprint"]
+    assert Path(second["calibration_corpus"]).read_bytes() == run.source.read_bytes()
+    assert second["imatrix_path"] != first["imatrix_path"]
+    assert second["quantized_Q4_K_M"] != first["quantized_Q4_K_M"]
+    assert run.converter.call_count == 1
+    assert run.imatrix.call_count == run.quantizer.call_count == 2
+
+
+def test_pipeline_fingerprints_synthetic_corpus_changes(
+    calibrated_pipeline: CalibrationPipeline,
+) -> None:
+    run = calibrated_pipeline
+    run.orchestrator = PipelineOrchestrator(
+        replace(run.orchestrator.config, external_corpus_path=None)
+    )
+    run.orchestrator.run()
+    first = run.state()
+    (run.model_dir / "config.json").write_text('{"hidden_size":256}', encoding="utf-8")
+    run.orchestrator.run()
+    second = run.state()
+    assert first["model_revision"] == second["model_revision"]
+    assert first["calibration_corpus_sha256"] != second["calibration_corpus_sha256"]
+    assert first["run_fingerprint"] != second["run_fingerprint"]
+    assert run.imatrix.call_count == run.quantizer.call_count == 2
+
+
+def test_pipeline_does_not_publish_if_imatrix_input_changes(
+    calibrated_pipeline: CalibrationPipeline,
+) -> None:
+    run = calibrated_pipeline
+
+    def modify_corpus(*, out_imatrix: Path, calibration_file: Path, **_kwargs: object) -> Path:
+        calibration_file.write_bytes(b"changed during imatrix")
+        out_imatrix.write_bytes(b"imatrix")
+        return out_imatrix
+
+    run.imatrix.side_effect = modify_corpus
+    with pytest.raises(PipelineError, match="changed during imatrix"):
+        run.orchestrator.run()
+    run.quantizer.assert_not_called()
+    run.publish.assert_not_called()
+    assert "imatrix_path" not in run.state()
+
+
+@pytest.mark.parametrize("empty_file", [False, True])
+def test_pipeline_rejects_missing_or_empty_imatrix(
+    calibrated_pipeline: CalibrationPipeline, empty_file: bool
+) -> None:
+    run = calibrated_pipeline
+
+    def no_valid_output(*, out_imatrix: Path, **_kwargs: object) -> Path:
+        if empty_file:
+            out_imatrix.write_bytes(b"")
+        return out_imatrix
+
+    run.imatrix.side_effect = no_valid_output
+    with pytest.raises(PipelineError, match="no valid output"):
+        run.orchestrator.run()
+    run.quantizer.assert_not_called()
+    run.publish.assert_not_called()
+
+
+def test_pipeline_rejects_changed_external_source_before_publication(
+    calibrated_pipeline: CalibrationPipeline,
+) -> None:
+    run = calibrated_pipeline
+    def change_source(*, output_gguf: Path, **_kwargs: object) -> Path:
+        run.source.write_bytes(b"changed during quantization")
+        output_gguf.write_bytes(b"GGUF")
+        return output_gguf
+
+    run.quantizer.side_effect = change_source
+    with pytest.raises(PipelineError, match="changed after input capture"):
+        run.orchestrator.run()
+    run.publish.assert_not_called()
+
+
+def test_manifest_persists_calibration_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "GGUF_FACTORY_ROOT", tmp_path)
+    artifact = tmp_path / "demo-Q4_K_M.gguf"
+    artifact.write_bytes(b"GGUF")
+    identity = CalibrationIdentity(
+        corpus_source="synthetic", corpus_sha256="a" * 64, corpus_size_bytes=100,
+        imatrix_recipe=ImatrixRecipe(ctx_size=512, n_gpu_layers=64, cpu_threads=7),
+    )
+    bundle = package_and_publish("demo", [artifact], calibration=identity)
+    manifest = ArtifactManifest.model_validate_json(
+        (bundle / "MANIFEST.json").read_text(encoding="utf-8")
+    )
+    assert manifest.calibration == identity
+    changed = identity.model_copy(update={"corpus_sha256": "b" * 64})
+    with pytest.raises(PipelineError, match="immutable MANIFEST"):
+        package_and_publish("demo", [artifact], calibration=changed)
+    legacy = manifest.model_dump(exclude={"calibration"})
+    assert ArtifactManifest.model_validate(legacy).calibration is None

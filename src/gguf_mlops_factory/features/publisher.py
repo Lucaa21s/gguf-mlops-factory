@@ -13,6 +13,7 @@ from gguf_mlops_factory.core.contracts import (
     ArtifactFileRecord,
     ArtifactManifest,
     ArtifactRole,
+    CalibrationIdentity,
     ParentArtifactRef,
     ToolchainBuildIdentity,
     ToolchainVersions,
@@ -82,6 +83,7 @@ def _compute_build_params_hash(
     run_fingerprint: str,
     file_hashes: dict[str, str],
     toolchain_build_id: str | None = None,
+    calibration: CalibrationIdentity | None = None,
 ) -> str:
     payload = json.dumps(
         {
@@ -90,6 +92,7 @@ def _compute_build_params_hash(
             "run_fingerprint": run_fingerprint,
             "files": dict(sorted(file_hashes.items())),
             **({"llama_cpp_build_id": toolchain_build_id} if toolchain_build_id else {}),
+            **({"calibration": calibration.model_dump(mode="json")} if calibration else {}),
         },
         sort_keys=True,
     )
@@ -110,6 +113,7 @@ def package_and_publish(
     validation_status: ValidationStatus = "unvalidated",
     *,
     toolchain_build: ToolchainBuildIdentity | None = None,
+    calibration: CalibrationIdentity | None = None,
 ) -> Path:
     try:
         model_slug = validate_slug(model_slug, label="model_slug")
@@ -189,6 +193,7 @@ def package_and_publish(
         run_fingerprint=run_fingerprint,
         file_hashes=file_hashes,
         toolchain_build_id=toolchain_build.build_id if toolchain_build is not None else None,
+        calibration=calibration,
     )
     build_id = (
         f"build-{run_fingerprint}" if run_fingerprint != "unknown" else f"build-{params_hash[:12]}"
@@ -211,6 +216,7 @@ def package_and_publish(
             llama_cpp_build=toolchain_build,
         ),
         validation_status=validation_status,
+        calibration=calibration,
         files=tuple(file_records),
     )
 

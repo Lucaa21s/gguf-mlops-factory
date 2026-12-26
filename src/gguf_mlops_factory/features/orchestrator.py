@@ -8,7 +8,11 @@ from pathlib import Path
 
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.core.config import settings
-from gguf_mlops_factory.core.contracts import ParentArtifactRef, ToolchainBuildIdentity
+from gguf_mlops_factory.core.contracts import (
+    CalibrationIdentity,
+    ParentArtifactRef,
+    ToolchainBuildIdentity,
+)
 from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.fs import (
     atomic_write_json,
@@ -20,9 +24,13 @@ from gguf_mlops_factory.core.fs import (
 )
 from gguf_mlops_factory.core.logging import logger
 from gguf_mlops_factory.features.acquisition import acquire_model, resolve_model_revision
-from gguf_mlops_factory.features.calibration import build_calibration_corpus
+from gguf_mlops_factory.features.calibration import (
+    PreparedCalibrationCorpus,
+    materialize_calibration_corpus,
+    prepare_calibration_corpus,
+)
 from gguf_mlops_factory.features.conversion import convert_hf_to_gguf
-from gguf_mlops_factory.features.imatrix import generate_imatrix
+from gguf_mlops_factory.features.imatrix import execute_imatrix, select_imatrix_recipe
 from gguf_mlops_factory.features.preflight import run_preflight
 from gguf_mlops_factory.features.publisher import package_and_publish
 from gguf_mlops_factory.features.quantizer import normalize_quant_types, quantize_model
@@ -47,7 +55,10 @@ def _hash_optional_file(path: Path | None) -> str | None:
         return None
     if not path.is_file():
         raise PipelineError(f"Calibration corpus is not a file: {path}")
-    return compute_file_sha256(path)
+    try:
+        return compute_file_sha256(path)
+    except OSError as exc:
+        raise PipelineError(f"Could not hash calibration corpus: {exc}") from exc
 
 
 def _check_cancelled(cancel_event: threading.Event | None, stage: str) -> None:
@@ -61,6 +72,7 @@ def compute_run_fingerprint(
     *,
     model_revision: str | None = None,
     toolchain_build: ToolchainBuildIdentity | None = None,
+    calibration: CalibrationIdentity | None = None,
 ) -> str:
     """Hash the canonical effective inputs for a pipeline run."""
     try:
@@ -75,17 +87,33 @@ def compute_run_fingerprint(
     if toolchain_build is not None and toolchain_build.llama_cpp_commit != toolchain_sha:
         raise PipelineError("Toolchain build identity does not match the llama.cpp revision.")
 
+    external_sha256 = (
+        _hash_optional_file(config.external_corpus_path) if config.use_imatrix else None
+    )
+    if calibration is not None:
+        if not config.use_imatrix:
+            raise PipelineError("Calibration identity is incompatible with disabled imatrix.")
+        expected_source = "external" if config.external_corpus_path is not None else "synthetic"
+        if calibration.corpus_source != expected_source:
+            raise PipelineError("Calibration corpus source does not match pipeline configuration.")
+        if external_sha256 is not None and calibration.corpus_sha256 != external_sha256:
+            raise PipelineError("External calibration corpus changed after input capture.")
+
+    fingerprint_version = 2
+    if toolchain_build is not None:
+        fingerprint_version = 3
+    if calibration is not None:
+        fingerprint_version = 4
+
     payload = {
-        "fingerprint_version": 3 if toolchain_build is not None else 2,
+        "fingerprint_version": fingerprint_version,
         "repo_id": config.repo_id,
         "model_slug": config.model_slug,
         "model_revision": source_sha,
         "outtype": config.outtype.strip().lower(),
         "quant_types": sorted(normalize_quant_types(config.quant_types)),
         "use_imatrix": config.use_imatrix,
-        "external_corpus_sha256": (
-            _hash_optional_file(config.external_corpus_path) if config.use_imatrix else None
-        ),
+        "external_corpus_sha256": external_sha256,
         "llama_cpp_commit": toolchain_sha,
         "python_version": sys.version.split()[0],
         "cuda_architectures": settings.CUDA_ARCHITECTURES,
@@ -93,6 +121,8 @@ def compute_run_fingerprint(
     }
     if toolchain_build is not None:
         payload["llama_cpp_build_id"] = toolchain_build.build_id
+    if calibration is not None:
+        payload["calibration"] = calibration.model_dump(mode="json")
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:32]
 
@@ -176,11 +206,29 @@ class PipelineOrchestrator:
         adapter.ensure_built(pin_commit=settings.LLAMA_CPP_COMMIT)
         toolchain_build = adapter.get_build_identity()
         llama_commit = toolchain_build.llama_cpp_commit
+
+        prepared_corpus: PreparedCalibrationCorpus | None = None
+        calibration: CalibrationIdentity | None = None
+        if self.config.use_imatrix:
+            _check_cancelled(cancel_event, "calibration")
+            prepared_corpus = prepare_calibration_corpus(
+                model_dir=model_dir,
+                model_slug=self.config.model_slug,
+                external_corpus_path=self.config.external_corpus_path,
+            )
+            calibration = CalibrationIdentity(
+                corpus_source=prepared_corpus.source,
+                corpus_sha256=prepared_corpus.sha256,
+                corpus_size_bytes=len(prepared_corpus.content),
+                imatrix_recipe=select_imatrix_recipe(),
+            )
+
         fingerprint = compute_run_fingerprint(
             self.config,
             llama_cpp_commit=llama_commit,
             model_revision=model_revision,
             toolchain_build=toolchain_build,
+            calibration=calibration,
         )
         workspace = settings.data_dir / "runs" / self.config.model_slug / fingerprint
 
@@ -205,6 +253,8 @@ class PipelineOrchestrator:
             model_dir=str(model_dir),
             preflight="passed",
         )
+        if calibration is not None:
+            state["calibration_identity"] = calibration.model_dump_json()
         self._save_state(state)
         logger.info(
             "pipeline_start",
@@ -244,22 +294,43 @@ class PipelineOrchestrator:
         # Stage 4 & 5: Official Model Calibration + Importance Matrix
         _check_cancelled(cancel_event, "calibration")
         imatrix_path: Path | None = None
-        if self.config.use_imatrix:
+        if calibration is not None and prepared_corpus is not None:
+            corpus_path = _restore_stage_file(state, "calibration_corpus", workspace)
+            if (
+                corpus_path is None
+                or state.get("calibration_corpus_sha256") != calibration.corpus_sha256
+            ):
+                corpus_path = materialize_calibration_corpus(
+                    prepared_corpus, self.config.model_slug, workspace_dir=workspace
+                )
+                _record_stage_file(state, "calibration_corpus", corpus_path, workspace)
+                if state["calibration_corpus_sha256"] != calibration.corpus_sha256:
+                    raise PipelineError(
+                        "Materialized calibration corpus does not match its identity."
+                    )
+                # A corrupted or missing corpus must not certify a cached imatrix.
+                state.pop("imatrix_path", None)
+                state.pop("imatrix_path_sha256", None)
+                state.pop("quantized_count", None)
+                self._save_state(state)
+
+            # The run no longer needs to retain the corpus bytes in memory.
+            prepared_corpus = None
             imatrix_path = _restore_stage_file(state, "imatrix_path", workspace)
             if imatrix_path is None:
-                corpus_path = build_calibration_corpus(
-                    model_dir=model_dir,
-                    model_slug=self.config.model_slug,
-                    external_corpus_path=self.config.external_corpus_path,
-                    workspace_dir=workspace,
-                )
-                imatrix_path = generate_imatrix(
+                # Each attempt gets a fresh output path, so a stale file cannot pass verification.
+                imatrix_path = execute_imatrix(
                     model_gguf=base_gguf,
                     calibration_file=corpus_path,
                     model_slug=self.config.model_slug,
-                    workspace_dir=workspace,
+                    recipe=calibration.imatrix_recipe,
+                    workspace_dir=workspace / "imatrix" / uuid.uuid4().hex,
                     toolchain=adapter,
                 )
+                if _restore_stage_file(state, "calibration_corpus", workspace) is None:
+                    raise PipelineError("Calibration corpus changed during imatrix calculation.")
+                if not imatrix_path.is_file() or imatrix_path.stat().st_size == 0:
+                    raise PipelineError("Importance matrix calculation produced no valid output.")
                 _record_stage_file(state, "imatrix_path", imatrix_path, workspace)
                 state.pop("quantized_count", None)
                 self._save_state(state)
@@ -300,11 +371,23 @@ class PipelineOrchestrator:
         _check_cancelled(cancel_event, "packaging")
         if adapter.get_build_identity() != toolchain_build:
             raise PipelineError("Native toolchain identity changed during the pipeline run.")
+        if calibration is not None:
+            if _restore_stage_file(state, "calibration_corpus", workspace) is None:
+                raise PipelineError("Calibration corpus changed during the pipeline run.")
+            if calibration.corpus_source == "synthetic":
+                current_corpus = prepare_calibration_corpus(
+                    model_dir=model_dir, model_slug=self.config.model_slug
+                )
+                if current_corpus.sha256 != calibration.corpus_sha256:
+                    raise PipelineError("Calibration source changed during the pipeline run.")
+            if _restore_stage_file(state, "imatrix_path", workspace) is None:
+                raise PipelineError("Importance matrix changed during the pipeline run.")
         if compute_run_fingerprint(
             self.config,
             llama_cpp_commit=llama_commit,
             model_revision=model_revision,
             toolchain_build=toolchain_build,
+            calibration=calibration,
         ) != fingerprint:
             raise PipelineError("Pipeline inputs changed during the run.")
         parents = [
@@ -332,6 +415,7 @@ class PipelineOrchestrator:
             llama_cpp_commit=llama_commit,
             parent_artifacts=parents,
             toolchain_build=toolchain_build,
+            calibration=calibration,
         )
         state["bundle_dir"] = str(bundle_dir)
         self._save_state(state)

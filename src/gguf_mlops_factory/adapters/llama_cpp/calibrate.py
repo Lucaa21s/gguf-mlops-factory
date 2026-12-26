@@ -29,6 +29,8 @@ class CalibrateMixin:
         in_files: list[Path] | None = None,
         nextn: bool = False,
         show_statistics: bool = False,
+        *,
+        cpu_threads: int | None = None,
     ) -> Path:
         imatrix_bin = self._find_binary("llama-imatrix")
         out_imatrix.parent.mkdir(parents=True, exist_ok=True)
@@ -45,7 +47,7 @@ class CalibrateMixin:
             "-c",
             str(ctx_size),
             "-t",
-            str(settings.CPU_THREADS),
+            str(settings.CPU_THREADS if cpu_threads is None else cpu_threads),
         ]
         if n_gpu_layers is not None:
             cmd.extend(["-ngl", str(n_gpu_layers)])
