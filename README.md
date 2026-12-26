@@ -1,527 +1,628 @@
 # gguf-mlops-factory
 
-Fábrica MLOps nativa em **Windows 11 + CUDA (`sm_86`)** alinhada ao **`ggml-org/llama.cpp` 1.2.0-dev (`47bde17`)** para compilação incremental, conversão HF → GGUF, calibração com `imatrix` GGUF (`--parse-special` / `--dkl-probe`), quantização dinâmica (`--target-bpw` / `--tensor-type` / I-quants), validação empírica de qualidade (`PPL` + `Mean KLD`), benchmark e serving em modo roteador.
+Fábrica MLOps para adquirir modelos do Hugging Face, convertê-los em GGUF com
+`llama.cpp`, calibrar, quantizar, avaliar, registrar e disponibilizar artefatos
+versionados. O foco é execução local com NVIDIA CUDA, proveniência verificável,
+recuperação de falhas e consumo explícito por versão.
 
----
+**Estado atual:** Fase 7 integrada ([PR #12](https://github.com/Lucaa21s/gguf-mlops-factory/pull/12)).
+O [CI da Fase 7](https://github.com/Lucaa21s/gguf-mlops-factory/actions/runs/51914466385)
+validou Ruff, mypy estrito e **238 testes portáteis em cada sistema (Windows e
+Linux)**, com seis testes de hardware excluídos por sistema. Isso não certifica
+um build CUDA nativo, uma avaliação real ou uma publicação no Hub.
 
-## Requisitos de Ambiente
+**Próxima etapa:** [Fase 8 — execução local e governança de releases](docs/PHASE_8_LOCAL_AGENT.md).
+Esse documento é o roteiro executável para o agente de IA local, com comandos,
+requisitos, prioridades, regras de segurança, critérios de aceitação e instruções
+para reportar resultados. A Fase 8 ainda não está implementada ou validada.
 
-- **Sistema Operacional:** Windows 11 Pro (Build 26300 / 26H2) sobre Dev Drive `ReFS` (`V:\`).
-- **Python & Gerenciador:** Python 3.13+ gerenciado exclusivamente via `uv` (`src-layout`, PEP 621 / PEP 735).
-- **Hardware Alvo:**
-  - **GPU:** NVIDIA GeForce RTX 3060 (12 GB VRAM, arquitetura Ampere `sm_86`) + CUDA Toolkit.
-  - **CPU / RAM:** AMD Ryzen 7 5700X (16 threads) + 16 GB RAM (guarda de segurança padrão: `>= 8.0 GB` livres).
-- **Ferramentas Nativas:** `git`, `cmake`, `nvcc`, `ninja` e compilador MSVC (`cl.exe` via Developer Command Prompt / `VsDevCmd.bat -arch=x64 -host_arch=x64`).
+## Sumário
 
----
+- [Arquitetura e estado funcional](#arquitetura-e-estado-funcional)
+- [Ambiente e configuração](#ambiente-e-configuração)
+- [Fluxo operacional](#fluxo-operacional)
+- [Comandos da CLI](#comandos-da-cli)
+- [Identidade e integridade dos artefatos](#identidade-e-integridade-dos-artefatos)
+- [Registry e Model Capability Catalog](#registry-e-model-capability-catalog)
+- [API, jobs e recuperação](#api-jobs-e-recuperação)
+- [Testes e validação](#testes-e-validação)
+- [Estrutura do projeto](#estrutura-do-projeto)
+- [Roadmap e agentes](#roadmap-e-agentes)
 
-## Configuração Inicial
+## Arquitetura e estado funcional
 
-1. Copie `.env.example` para `.env` na raiz do repositório e preencha seu `HF_TOKEN` (caso publique ou baixe modelos privados):
-   ```powershell
-   Copy-Item .env.example .env
-   ```
-
-2. Sincronize o ambiente virtual isolado (`.venv`) com `uv`:
-   ```powershell
-   uv sync
-   ```
-
-3. Valide o gate portátil de qualidade (sem GPU NVIDIA ou CIM do Windows):
-   ```powershell
-   uv sync --locked --group dev
-   uv run --no-sync poe check-portable
-   ```
-
-4. Em um host Windows com CUDA e os requisitos de hardware acima, execute os testes reais:
-   ```powershell
-   uv run --no-sync poe check-hardware
-   ```
-   Use `uv run --no-sync poe check` para executar o gate completo, incluindo os testes de hardware. A CI executa apenas o gate portátil em Linux e Windows; isso não certifica uma execução de conversão ou quantização com GPU.
-
----
-
-## Comandos da CLI (`gguf-mlops-factory`)
-
-### 1. Auditoria de Hardware e Toolchain (`preflight`)
-Verifica telemetria real da GPU (`nvidia-smi`), memória física livre (`Win32_OperatingSystem`) e presença de `git` e `cmake`:
-```powershell
-uv run gguf-mlops-factory preflight
-```
-*(Use `--no-enforce-ram-guard` se a RAM livre estiver abaixo de 8.0 GB.)*
-
-### 2. Compilação Nativa Verificada do `llama.cpp` (`build-toolchain`) — Papel 1
-Verifica todos os 5 binários essenciais (`llama-server.exe`, `llama-quantize.exe`, `llama-imatrix.exe`, `llama-perplexity.exe`, `llama-bench.exe`), valida `nvcc`/`cl.exe` no Windows e compila com `-DGGML_NATIVE=ON -DGGML_CUDA_FA_QUANTS=f16,q8_0,q4_0 -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DLLAMA_CURL=OFF`:
-```powershell
-uv run gguf-mlops-factory build-toolchain
-uv run gguf-mlops-factory build-toolchain --update            # git pull --ff-only + recompilação limpa
-uv run gguf-mlops-factory build-toolchain --fa-all-quants     # FlashAttention para todos os tipos de KV
-uv run gguf-mlops-factory build-toolchain --fa-quants f16,q8_0,q4_0
-uv run gguf-mlops-factory build-toolchain --force             # rebuild completo do zero
+```mermaid
+flowchart TD
+    HF[Hugging Face: revisão fixa] --> A[Aquisição e verificação do snapshot]
+    T[llama.cpp: commit e identidade do build] --> C[Conversão BF16/F16]
+    A --> C
+    C --> I[Calibração e imatrix opcionais]
+    C --> Q[Quantização]
+    I --> Q
+    Q --> P[Empacotamento e SHA-256]
+    P --> R[Release local imutável e Registry]
+    C --> E[Avaliação: baseline e corpus independente]
+    R --> E
+    R --> B[Benchmark e perfis de execução]
+    E --> G[Gate de qualidade por artefato]
+    G -->|Aprovado e upload solicitado| H[Hub: commit e build fixos]
+    R --> S[Serving por caminho explícito ou roteador]
+    R --> K[Model Capability Catalog]
+    E --> K
+    API[API local e jobs persistentes] --> A
+    API --> K
 ```
 
-O build reutilizável precisa de um checkout Git limpo e de um registro
-`external/llama.cpp/build/.factory-toolchain.json`. O registro é emitido somente após
-compilação bem-sucedida, verificação do commit, leitura das opções efetivas do CMake e
-hash SHA-256 dos executáveis e bibliotecas compartilhadas encontrados no build.
-O manifesto de release produzido pelo pipeline inclui essa identidade e seu digest.
-
-Builds legados sem registro, corrompidos ou incompatíveis são recompilados **do zero**:
-o diretório gerado `external/llama.cpp/build/` é substituído, sem remover os modelos
-ou o checkout de origem. Se houver arquivos de origem modificados, a operação falha
-sem descartá-los. Sem opção explícita de FlashAttention, uma receita registrada é
-reutilizada; para voltar à receita padrão use `--fa-quants f16,q8_0,q4_0`.
-A opção `--pin-commit` aceita SHA completo ou prefixo hexadecimal conhecido localmente
-(7 a 40 caracteres); para buscar uma revisão ausente, informe o SHA completo.
-O valor `LLAMA_CPP_COMMIT` é respeitado quando não há pin explícito.
-O registro é uma verificação local de integridade, não uma assinatura externa ou
-garantia de compilação bit a bit em outras máquinas.
-
-### 3. Execução Completa do Pipeline (`run`) — Papéis 2, 3 e 4
-Executa aquisição, conversão HF → GGUF (`ConversionOptions` com `--use-temp-file` padrão, suporte a `--fp8-as-q8`, `--fuse-qkv`, `--fuse-gate-up-exps`, `--target-model-dir`, `--sentence-transformers-dense-modules`, `--split-max-size`, `--metadata`, `--no-mtp`, `--no-ple`, `--remote` e `--dry-run`), calibração `imatrix` em formato GGUF (`.imatrix.gguf`, `--parse-special` ativo e suporte a `--dkl-probe` / `--probe-chunks` / `--in-file` / `--no-ppl`), quantização multi-bit (`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ3_XXS`, `IQ3_XS`, `IQ3_M`, `IQ4_NL`, `IQ4_XS` via `QuantRecipe` com `--target-bpw`, `--target-size`, `--target-scoring`, `--tensor-type`, `--tensor-type-file`, `.bpw_state` e `--max-buffer-size 4096`) e empacotamento `SHA256SUMS.json`:
-```powershell
-uv run gguf-mlops-factory run `
-  --repo-id Qwen/Qwen2.5-3B-Instruct `
-  --slug Qwen2.5-3B-Instruct `
-  --quant Q4_K_M `
-  --quant Q5_K_M `
-  --quant Q8_0
-```
-
-### 4. Validação de Qualidade (`eval-quality`) — Papel 4
-Gera e faz cache dos logits do modelo base (`BF16`/`F16`) em `data/interim/<nome>/<nome>.baseline.logits` e avalia cada quantização via `llama-perplexity --kl-divergence`, salvando `PPL`, `Mean KLD` e `Same Top-P %` em `evals/quality.json`:
-```powershell
-uv run gguf-mlops-factory eval-quality `
-  --base-model data/interim/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-bf16.gguf `
-  --model outputs/Qwen2.5-3B-Instruct-release/<build_id>/Qwen2.5-3B-Instruct-Q8_0.gguf `
-  --eval-file data/calibration/Qwen2.5-3B-Instruct_calibration.txt `
-  --name Qwen2.5-3B-Instruct `
-  --quant-type Q8_0 `
-  --chunks 2
-```
-*(Resultado real validado na RTX 3060 para `Qwen2.5-3B-Instruct-Q8_0`: **`Mean KLD = 0.001272`**, **`Same Top-P = 98.235%`**, status `PASS`.)*
-
-### 5. Benchmark Empírico (`bench`) — Papel 5
-Executa `llama-bench` com `-ngl -1 -fa on -ctk q8_0 -ctv q8_0` nas profundidades `-d 0`, `-d 4096` e `-d 16384` e registra `pp` e `tg` (tok/s) em `evals/benchmarks.json`:
-```powershell
-uv run gguf-mlops-factory bench `
-  --model outputs/Qwen2.5-3B-Instruct-release/<build_id>/Qwen2.5-3B-Instruct-Q8_0.gguf `
-  --name Qwen2.5-3B-Instruct `
-  --quant-type Q8_0
-```
-
-### Identidade de execução
-
-O comando `run` aceita `--revision` (branch, tag ou SHA completo do Hugging Face).
-Referências mutáveis são resolvidas para o SHA antes da aquisição, e o manifesto registra
-esse SHA. Os snapshots ficam em `data/upstream/v2/<repo-hash>/<revision>/` e os artefatos
-intermediários do pipeline em `data/runs/<slug>/<fingerprint>/`, sem reutilizar os diretórios
-legados de outras revisões. O bundle final fica em
-`outputs/<slug>-release/<build_id>/`, onde `build_id` é o SHA-256 completo (com
-prefixo `build-`) da proveniência e do inventário registrados no manifesto v2.
-Substitua `<build_id>` nos exemplos pelo diretório retornado pelo comando `run`.
-Releases legados não são migrados nem sobrescritos.
-
-O Publisher copia os artefatos (sem hardlinks), verifica o manifesto e todos os
-hashes em `data/release-staging/` e promove o diretório completo por rename
-atômico. Esses diretórios devem estar no mesmo volume. Uma nova tentativa verifica
-e reutiliza o release íntegro, inclusive após falha de registro ou publicação;
-um release divergente é rejeitado sem reparo automático. O custo dessa proteção
-é espaço adicional no disco para as cópias. Backups e permissões do sistema de
-arquivos continuam necessários: hashes não substituem assinatura ou armazenamento WORM.
-
-No Hugging Face, novos releases ocupam `builds/<build_id>/` e são publicados
-em um único commit condicionado ao SHA anterior. Um caminho já existente é
-verificado, não sobrescrito; o log retorna uma URL vinculada ao commit exato.
-Os exemplos de consumo devem apontar para o build desejado, não para uma
-suposta versão mais recente. A importação de manifestos v2 exige o bundle
-completo; manifestos v1 permanecem importáveis como metadados legados.
-
-#### Integridade do snapshot upstream
-
-Antes de usar um snapshot, a fábrica consulta o inventário completo de arquivos
-com metadados do commit exato no Hugging Face Hub. Cada arquivo é verificado
-pelo tamanho e pelo OID Git (SHA-1 de blob, para arquivos Git comuns) ou pelo
-SHA-256 LFS (para arquivos LFS). O SHA-256 dos bytes locais de todos os arquivos
-também é calculado, incluindo arquivos de configuração, tokenizers, shards e
-arquivos em subdiretórios. Não são usados timestamps ou o cache de metadados do
-SDK como prova de integridade.
-
-A verificação rejeita caminhos inseguros, colisões de nomes entre Windows e
-Linux, links simbólicos/junções, arquivos inesperados, metadados incompletos e
-conteúdo divergente. Há uma tentativa de download forçado apenas para cada
-arquivo ausente ou divergente, sempre na revisão fixada. Arquivos extras não
-são apagados; inspecione o diretório e mova os arquivos inesperados antes de
-tentar novamente. Somente os metadados internos em `.cache/huggingface/` são
-excluídos do inventário de arquivos do modelo.
-
-A identidade `upstream_snapshot_id` integra o fingerprint versão 5 (inclusive
-para execuções sem imatrix), o estado e o manifesto de publicação, junto com
-os hashes, tamanhos e evidências remotas de todos os arquivos. Builds de
-versões anteriores não são retomados pela primeira vez com essa nova
-identidade; snapshots existentes são verificados e podem ser reutilizados.
-A origem é revalidada depois de uma nova conversão, antes de registrar seu
-resultado, e antes de publicar. Isso exige leituras sequenciais adicionais dos
-pesos grandes, mas não os carrega inteiramente em RAM.
-
-A verificação depende da disponibilidade e da integridade dos metadados
-retornados pelo Hub; não é uma atestação assinada independente nem verifica
-semântica/arquitetura de todos os formatos de modelo. Repositórios sem
-metadados de digest suportados falham de forma explícita. O bloqueio entre
-processos para eliminar janelas de concorrência permanece uma etapa separada.
-
-#### Identidade da calibração e imatrix
-
-Quando `imatrix` está habilitada, o pipeline captura o corpus antes de calcular o
-fingerprint. O SHA-256, o tamanho, a origem (externa ou sintética) e a receita
-efetiva da imatrix são registrados no estado da execução e em `MANIFEST.json`.
-O corpus externo UTF-8 mantém seus bytes originais, inclusive as quebras de linha;
-o corpus sintético é gravado diretamente em UTF-8. A decisão adaptativa de
-contexto e camadas na GPU é tomada uma única vez por execução:
-
-| VRAM livre | Contexto | Camadas solicitadas na GPU |
-|---|---:|---:|
-| >= 10000 MiB | 1024 | 99 |
-| 6000–9999 MiB | 512 | 64 |
-| < 6000 MiB | 256 | 32 |
-
-A receita também registra threads, formato de saída, opções de parsing, probe e
-chunks. Variações de VRAM dentro da mesma faixa não invalidam o cache; mudanças
-de receita ou conteúdo geram outro fingerprint. O corpus materializado e a
-imatrix são verificados antes da publicação. Arquivos corrompidos em uma
-retomada invalidam as etapas dependentes, e novas tentativas de imatrix usam
-diretórios separados. Execuções antigas com imatrix são invalidadas uma vez
-pela nova versão do fingerprint; execuções sem imatrix mantêm a identidade
-anterior.
-
-A receita registra os argumentos solicitados ao llama.cpp, não o offload real,
-nem comprova a representatividade estatística ou a reprodutibilidade bit a bit
-da calibração. O bloqueio entre processos continua sendo uma etapa separada.
-
-### 6. Serving Inteligente em Modo Roteador (`serve`) — Papel 5
-Inicia o `llama-server.exe` em modo roteador com carregamento sob demanda (`--models-autoload`), despejo LRU por margem de VRAM (`--models-memory-margin 512`), porta automática (`--port 0`), contexto nativo (`-c 0`) protegido por auto-fit (`-fit on --fit-target 512 --fit-ctx 4096`), Flash Attention (`-fa on`), KV cache `q8_0` (`-ctk q8_0 -ctv q8_0`), slots unificados (`-np -1`), especulação `ngram-mod` e cache persistente em disco (`-cdisk data/prompt-cache --cache-disk-max-size 4096`):
-```powershell
-uv run gguf-mlops-factory serve
-```
-
-Opções úteis:
-- **Modelo específico:** `uv run gguf-mlops-factory serve -m outputs/Qwen2.5-3B-Instruct-release/<build_id>/Qwen2.5-3B-Instruct-Q8_0.gguf`
-- **Modelos com camadas MTP nativas:** `uv run gguf-mlops-factory serve --spec-type draft-mtp,ngram-mod`
-- **Modelo draft externo:** `uv run gguf-mlops-factory serve -m modelo.gguf -md draft.gguf --draft-max 8 --draft-min 2`
-- **Limitar contexto manualmente:** `uv run gguf-mlops-factory serve -c 16384`
-
----
-
-## Estrutura do Projeto
-
-- `src/gguf_mlops_factory/core/`: Configurações (`pydantic-settings`), contratos (`contracts.py`), helpers seguros de filesystem/hash (`fs.py`), exceções tipadas, protocolos (`TypedDict`/`Protocol`) e logs estruturados (`structlog`).
-- `src/gguf_mlops_factory/adapters/`: Integração real com `nvidia-smi`/CIM Windows, pacote modular `llama_cpp/` (Papéis 1 a 5) e `huggingface-hub` (`hf_transfer`).
-- `src/gguf_mlops_factory/features/`: Os estágios do pipeline (`preflight`, `acquisition`, `conversion`, `calibration`, `imatrix`, `quantizer`, `quality`, `publisher`, `orchestrator`).
-- `src/gguf_mlops_factory/registry/`: Registry SQLite em WAL (`store.py`), catálogo de capacidades (`catalog.py`) e ingestão/migração (`ingestion.py`).
-- `src/gguf_mlops_factory/api/`: Control plane HTTP stdlib (`server.py`) com limite de payload/autenticação e gerenciador assíncrono limitado/cancelável (`jobs.py`).
-- `src/gguf_mlops_factory/evolution/`: Benchmark empírico (`llama-bench`) e destilação automática de lições para `evals/pending_rules.md`, `AGENTS.md` e `.github/skills/`.
-- `.github/workflows/ci.yml`: Gate de CI portátil em Linux e Windows, com lockfile validado, lint, tipagem e testes sem hardware específico.
-- `tests/`: Suíte de testes unitários, integração, segurança e confiabilidade; testes de hardware real são marcados com `hardware`.
-
-
-## Registry SQLite e Model Capability Catalog
-
-A publicação local registra automaticamente o `MANIFEST.json` no banco
-`data/registry.sqlite3`. Manifestos já existentes podem ser importados explicitamente:
-
-```powershell
-uv run gguf-mlops-factory registry import-manifest .\outputs\model-release\<build_id>\MANIFEST.json
-```
-
-Registre metadados funcionais e estimativas de memória:
-
-```powershell
-uv run gguf-mlops-factory registry add-capability `
-  --model-id org/model `
-  --architecture llama `
-  --max-context 32768 `
-  --modalities text,image `
-  --quants Q4_K_M,Q5_K_M `
-  --vram Q4_K_M=7600,Q5_K_M=9000
-```
-
-Consulte o catálogo combinando modalidade, contexto, quantização, VRAM e métricas
-de avaliação:
-
-```powershell
-uv run gguf-mlops-factory registry search `
-  --modality text `
-  --modality image `
-  --min-context 8192 `
-  --max-vram-mb 8192 `
-  --quant Q4_K_M `
-  --max-mean-kld 0.05 `
-  --min-top-p 95 `
-  --eval-file-sha256 <CORPUS_SHA256> `
-  --eval-context-size 4096
-```
-
-Migre históricos legados quando os artefatos puderem ser resolvidos sem ambiguidade:
-
-```powershell
-uv run gguf-mlops-factory registry migrate-history
-```
-
-O Registry usa o schema SQLite v4. A migração preserva registros anteriores e
-não inventa evidência ausente: o manifesto completo de um build já existente só
-fica disponível após a reimportação do original, compatível com os dados
-anteriores. Novas publicações preservam o manifesto integral, incluindo
-toolchain, calibração, snapshot upstream e inventário.
-
-```powershell
-uv run gguf-mlops-factory registry show-manifest <build_id>
-```
-
-O catálogo não infere capacidades a partir do nome do modelo. Os metadados
-funcionais são declarações no nível do modelo (`capability_scope`), não
-certificações de cada build. `available_quants` contém a declaração manual e
-`registered_quants` contém as quantizações dos pesos registrados. Se existirem
-pesos registrados, os filtros de quantização, qualidade e VRAM selecionam
-artefatos concretos; sem pesos, somente a declaração do modelo pode satisfazer
-consultas compatíveis. O campo `match_scope` distingue esses casos. Use
-`--require-registered-artifact` para excluir declarações sem artefato, e
-`--build-id`, `--model-revision` ou `--build-validation-status` para restringir
-a versão. Registro não garante que o arquivo ainda exista no disco.
-
-Registre uma medição de memória de um artefato específico (o ID completo é
-retornado em `matching_artifacts`):
-
-```powershell
-uv run gguf-mlops-factory registry add-resource-profile `
-  --model-id org/model `
-  --quant Q4_K_M `
-  --artifact-id <artifact_id> `
-  --measured `
-  --vram-mb 7600 `
-  --context-size 8192 `
-  --gpu-name "NVIDIA GeForce RTX 3060" `
-  --source manual
-```
-
-Uma medição antiga sem ID continua armazenada no nível do modelo/quantização,
-mas não comprova a VRAM de um build específico. Perfis estimados nesse nível
-continuam utilizáveis, identificados pelo campo `evidence_scope`. Medições
-vinculadas a artefatos exigem GPU e contexto explícitos. O filtro
-`--measured-vram-only` exige uma medição mesmo sem limite de VRAM;
-`--gpu-name` restringe a GPU. Uma medição com contexto desconhecido não satisfaz
-um contexto mínimo explícito. A medição é cadastrada pelo operador; o catálogo
-não mede VRAM automaticamente.
-
-Os filtros de qualidade, versão e perfis de recursos são correlacionados ao
-mesmo artefato. Os filtros de qualidade também precisam corresponder à mesma
-avaliação (incluindo corpus, baseline e contexto, quando informados).
-As estimativas e medições mínimas retornadas referem-se aos candidatos
-selecionados, enquanto `matching_resource_profiles` identifica os perfis que
-atendem às restrições. A API `POST /catalog/query` aceita os mesmos filtros
-por meio de `RegistryQuery`.
-
-
-## Recuperação de jobs e reconciliação de releases
-
-O comando `serve-api` persiste os jobs, solicitações de cancelamento, resultados
-e eventos em `data/jobs.sqlite3`, separado do Registry. Uma única instância
-possui o banco por vez, por meio de um lock do sistema operacional. O lock
-permanece até os workers ativos terminarem. Instâncias embutidas de
-`JobManager` podem optar pelo armazenamento persistente com `database_path`.
-
-Após uma interrupção do processo, jobs que estavam enfileirados ou executando
-são marcados `interrupted` (ou `cancelled` quando havia cancelamento
-explicitamente solicitado). Nenhum build é disparado automaticamente no
-reinício. Consulte `GET /jobs/<job_id>` e solicite
-`POST /jobs/<job_id>/retry` para criar uma nova tentativa, com ID próprio e
-`parent_job_id` apontando para a tentativa anterior. O endpoint
-`POST /builds` aceita também `revision`; a primeira execução registra o
-SHA de origem antes do pipeline e a tentativa seguinte reutiliza esse SHA
-quando disponível. Se ainda não existia SHA resolvido, a referência será
-resolvida na tentativa seguinte. Alterações no corpus, receitas ou toolchain
-podem resultar em outro fingerprint; não é uma promessa de replay bit a bit.
-
-O cancelamento de um job ainda enfileirado é imediato. Durante a execução é
-cooperativo; se a publicação terminou com sucesso antes do cancelamento surtir
-efeito, o resultado bem-sucedido e seu diretório são preservados. Em falha de
-persistência, o gerenciador deixa de aceitar jobs; uma retomada explícita pode
-ser necessária. Jobs anteriores à adoção da persistência não são recuperáveis.
-
-A execução do pipeline usa um lock exclusivo por raiz da fábrica para evitar
-duas execuções simultâneas sobre caches e checkpoints compartilhados. O estado
-canônico é armazenado em `data/runs/<slug>/<fingerprint>/PIPELINE_STATE.json`;
-`data/state/<slug>.json` permanece como visão da última execução e origem
-de migração compatível. Retomar um fingerprint anterior reaproveita somente
-os artefatos existentes e verificados pelo pipeline. O lock não gerencia
-processos nativos órfãos nem outros comandos que não executem o orquestrador.
-
-Verifique a consistência física dos releases v2 no diretório de outputs:
-
-```powershell
-uv run gguf-mlops-factory registry reconcile-releases
-```
-
-A auditoria verifica o inventário e os hashes dos bundles, compara-os com
-os registros e relata releases ausentes, corrompidos, conflitantes ou sem
-proveniência completa. Para registrar evidência ausente de um bundle íntegro,
-execute explicitamente:
-
-```powershell
-uv run gguf-mlops-factory registry reconcile-releases --repair
-```
-
-A reparação não apaga arquivos, não sobrescreve registros conflitantes nem
-publica novamente no Hub. A auditoria considera o layout versionado dentro
-do outputs configurado; arquivos legados ou bundles externos não são
-migrados automaticamente. A abertura do Registry pode inicializar ou migrar
-o schema, mas o modo sem `--repair` não registra releases.
-
-## Segurança e operação da API
-
-O control plane é destinado a operadores confiáveis. Por padrão, escuta em
-`127.0.0.1:8088`; binds fora do loopback exigem `API_KEY`. Configure uma chave
-de operador longa e aleatória via ambiente (não por argumento de linha de
-comando, que pode aparecer na lista de processos). Opcionalmente, configure
-`API_READ_KEY`, distinta da primeira, para acesso somente de leitura. As duas
-aceitam `Authorization: Bearer ...` **ou** `X-API-Key`, não ambos simultaneamente.
-O modo local sem chave permanece disponível para desenvolvimento.
-
-| Endpoint | Acesso com chaves configuradas |
+| Recurso | Estado e limites da Fase 7 |
 |---|---|
-| GET /health | Público; estado resumido |
-| GET /ready, GET /metrics | Leitor ou operador |
-| GET /models, GET /jobs, GET /jobs/{job_id} | Leitor ou operador |
-| POST /catalog/query | Leitor ou operador |
-| POST /builds, POST /jobs/{job_id}/retry, POST /jobs/{job_id}/cancel | Operador |
+| Aquisição e conversão | Implementadas; revisão resolvida para SHA, inventário validado. Execução nativa requer modelo suportado e recursos. |
+| Toolchain CUDA | Identidade de commit, configuração CMake e hashes de binários/bibliotecas; não é build bit a bit reproduzível em qualquer host. |
+| Calibração, imatrix e quantização | Implementadas, com receita e corpus identificados; validação nativa da versão atual pendente. |
+| Release local | Bundle v2 versionado, manifesto, checksums, staging e promoção por rename. |
+| Qualidade e benchmark | Protocolos e observações registrados; aprovação numérica separada do manifesto. |
+| Publicação no Hub | Upload versionado e verificação do inventário remoto; gate opcional, não obrigatório no fluxo legado. |
+| Registry e catálogo | SQLite schema 5, correlação por artefato, capacidades declaradas e perfis medidos/estimados diferenciados. |
+| API e jobs | Control plane local, persistência, cancelamento cooperativo, retry explícito, autenticação opcional local. |
+| Serving | Início do `llama-server`, modelo explícito ou roteador; ainda não seleciona apenas releases aprovados pelo gate. |
+| Governança e promoção | Planejada para Fase 8; não há lifecycle de promoção/rollback, política de retenção de artefatos ou attestations remotas. |
 
-Use proxy reverso com TLS, firewall e limites de taxa e de duração de conexão
-para acesso remoto; a API stdlib não implementa TLS, identidade por usuário,
-isolamento multi-tenant ou rate limit por IP. Não exponha o listener HTTP
-diretamente à Internet. Em modo autenticado, detalhes de carga saem de
-`/health` e ficam em `/metrics`. As listas `/models`, `/jobs` e
-`/catalog/query` aceitam `?offset=0&limit=100` (máximo 500 por página);
-`count` é o tamanho da página e `total` é o número de resultados. A paginação
-do catálogo limita a resposta, mas não evita a leitura integral da consulta
-interna ao Registry.
+A aplicação é especializada em artefatos GGUF, não é um framework geral de
+agentes, um serviço multi-tenant ou um orquestrador de GPU distribuído.
 
-A API rejeita propriedades de build desconhecidas, quantizações não suportadas,
-JSON ambíguo, revisões inválidas, payloads maiores que 1 MiB e desativação da
-proteção de RAM. Para corpus externos, provisionar apenas arquivos `.txt` não
-sensíveis em `data/api-corpora/` (máximo 64 MiB por arquivo). O caminho pode
-ser relativo à pasta ou absoluto, desde que resolva dentro dela. A política
-também é aplicada a retries e novamente antes do worker da CLI iniciar.
-A pasta deve permanecer sob controle do operador; a API não protege contra
-um adversário com acesso local de escrita ou substituições durante a execução.
-O comando local `run` mantém suas opções existentes.
+## Ambiente e configuração
 
-Os limites configuráveis incluem:
-- `API_MAX_CONNECTIONS=16`: excesso de conexões recebe 503 antes de criar thread.
-- `API_MAX_PENDING_JOBS=32`: trabalhos pendentes (incluindo execução) recebem
-  429 quando a capacidade se esgota.
-- `API_MAX_RETAINED_JOBS=10000`: a CLI recusa novos jobs com 503 ao alcançar o
-  limite de histórico; não apaga tentativas, releases ou evidências existentes.
+### Perfil e requisitos
 
-O limite de histórico é uma política conservadora de retenção, não uma rotina
-de expurgo. Monitore a capacidade, ajuste-a conforme recursos e mantenha backups
-consistentes dos bancos SQLite com a API parada. Arquivamento seletivo, expurgo,
-quotas por usuário e armazenamento distribuído não são implementados.
+- Python 3.13 (versão utilizada pela CI; `pyproject.toml` aceita 3.13+) e `uv`.
+- Windows 11 + NVIDIA CUDA é o ambiente-alvo original. Perfil de referência:
+  RTX 3060 de 12 GiB (Ampere, `sm_86`), Ryzen 7 5700X (16 threads), 16 GiB RAM,
+  armazenamento local/Dev Drive. **Não são requisitos universais**; adapte ao host.
+- Linux tem suporte portátil testado, binários sem `.exe`, telemetria via
+  `/proc/meminfo` e locks POSIX; o fluxo CUDA completo precisa ser validado no host.
+- Native build: `git`, `cmake`, `nvcc`, compilador C/C++ compatível com CUDA,
+  `ninja` (preferido quando disponível). No Windows, use ambiente MSVC x64
+  (Developer PowerShell/Command Prompt; `VsDevCmd.bat -arch=x64 -host_arch=x64`).
+- Driver NVIDIA funcional (`nvidia-smi`). Rede para dependências, Hub e Git do
+  llama.cpp; token do Hub apenas quando necessário. Verifique licença, acesso e
+  arquitetura suportada na revisão do conversor escolhida.
+- Espaço de armazenamento: snapshots, baseline GGUF, imatrix, quantizações,
+  logits, staging e bundle são arquivos separados. O mínimo de disco do preflight
+  não dimensiona o espaço de pico. Reserve margem antes de executar; use um único
+  volume local para `data/release-staging` e `outputs`.
 
-`/ready` verifica se o gerenciador está ativo e se os bancos são legíveis;
-não garante GPU, espaço em disco, conectividade com o Hub ou capacidade
-de aceitar um novo build. `/metrics` fornece contagens de status HTTP agregadas
-por classe, rejeições de conexões e contagens de jobs por estado/capacidade
-sem IDs de usuário ou modelo. Os contadores HTTP são reiniciados com o processo;
-o histórico de jobs é persistido. As respostas incluem `X-Request-ID`.
-Configure `LOG_FORMAT=json` para logs estruturados; os logs de API não incluem
-headers, corpo ou URL bruta e correlacionam submissões e retries pelo ID de job.
-As mensagens de falha da API não incluem exceções internas de armazenamento.
-Proteja também os logs de pipeline e os arquivos locais; não são um sandbox
-para modelos ou executáveis de origem desconhecida.
+### Instalação e teste portátil
 
-## Qualificação do release e benchmarks reproduzíveis
-
-O comando `run` continua gerando um bundle local v2 imutável e registrando
-seu manifesto como `unvalidated`. A qualificação é uma evidência **separada**:
-um gate aprovado não altera o manifesto, o build ID nem declara capacidades
-funcionais ou multimodais que não tenham sido testadas.
-
-Use o baseline exato registrado como pai do release (consulte o checkpoint
-`data/runs/<slug>/<fingerprint>/PIPELINE_STATE.json`, campo `base_gguf`).
-Escolha um corpus de avaliação representativo, **independente** da calibração.
-Execute uma avaliação para cada GGUF de pesos do bundle:
+Na raiz do checkout, copie o exemplo de ambiente somente se `.env` não existir:
 
 ```powershell
-uv run gguf-mlops-factory eval-quality --base-model <base.gguf> --model <release>/model-Q4_K_M.gguf --eval-file <evaluation.txt> --name model --quant-type Q4_K_M --ctx-size 512
-uv run gguf-mlops-factory bench --model <release>/model-Q4_K_M.gguf --name model --quant-type Q4_K_M --depth 0
-uv run gguf-mlops-factory registry gate-release <release> --eval-file <evaluation.txt> --ctx-size 512 --max-kld 0.05 --min-top-p 95
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+uv python install 3.13
+uv sync --locked --group dev --python 3.13
+uv run --no-sync poe check-portable
 ```
 
-Repita `eval-quality` para todas as quantizações do release. Se usar
-`--chunks` na avaliação, informe o mesmo valor no gate. O critério também
-permite um teto opcional `--max-ppl`. Os limites são decisões configuráveis
-do operador, não garantias universais de qualidade. O gate verifica os hashes
-de todos os artefatos do bundle, a evidência do Registry, o baseline, corpus,
-contexto, chunks, threads e identidade completa do toolchain. A observação
-compatível mais recente tem precedência: evidência ausente, métricas inválidas,
-corpus idêntico à calibração, ou resultado abaixo dos critérios bloqueiam
-a aprovação. Relatórios são salvos em `evals/gates/<build_id>/<report_id>.json`,
-fora do bundle imutável. O comando retorna código diferente de zero se bloqueado.
+Equivalente em Bash (Linux):
 
-Para publicar **somente após aprovação**, adicione a opção
-`--publish-repo org/repo` ao comando `registry gate-release`. O comando
-`run --publish-repo` legado continua disponível por compatibilidade e não
-executa o gate automaticamente. Em produção, use o caminho de publicação
-qualificada; não confunda a aprovação numérica de pesos com validação de
-chat, embeddings, tool calling ou projetores multimodais.
+```bash
+[ -f .env ] || cp .env.example .env
+uv python install 3.13
+uv sync --locked --group dev --python 3.13
+uv run --no-sync poe check-portable
+```
 
-O cache de logits usa SHA-256 integral de baseline e corpus, parâmetros de
-avaliação e identidade do build nativo. O arquivo de logits e sua informação
-de tamanho/hash são verificados antes de reutilização; caches antigos não
-são usados como evidência. Os inputs e a identidade nativa são revalidados
-após a execução. Avaliações modernas registram a identidade do alvo, dados,
-logits, protocolo, limites e métricas em um registro distinto por observação.
-Histórico legado não certifica gates. A interpretação de PPL/KLD/top-p
-não substitui testes de tarefa; a execução usa a política de offload padrão
-do binário no teste de qualidade, sem promessa de igualdade bit a bit entre
-drivers e hardwares.
+Use `uv run --no-sync` após sincronizar para evitar mudanças implícitas no
+ambiente. Não edite `uv.lock` manualmente. `--locked` falha se o lockfile
+precisar de atualização. Não instale ou atualize componentes nativos do sistema
+sem autorização; um host sem pré-requisitos deve reportar bloqueio.
 
-O benchmark fixa prompt de 512 tokens, geração de 128 tokens, cinco
-repetições, KV cache q8_0, Flash Attention e as threads configuradas.
-Cada profundidade requer observações de prompt e geração válidas. O
-schema 5 do Registry preserva benchmarks antigos e adiciona o protocolo
-JSON das novas observações, com identidade do artefato, toolchain, parâmetros
-e informações de CPU/GPU/driver disponíveis. Regressões modernas só são
-comparadas com protocolos correspondentes e evidência de hardware disponível;
-resultados históricos sem proveniência não certificam essas comparações.
-O gate atual usa métricas de qualidade, não um mínimo de throughput.
+### Configurações efetivas
 
-Qualidade e benchmark compartilham o lock de execução do pipeline, incluindo
-a gravação do histórico, e cada subprocesso dessas duas operações tem um
-timeout configurável por `NATIVE_EVAL_TIMEOUT_SECONDS` (padrão 7200 segundos).
-Isso não constitui um supervisor de processos órfãos. A leitura de RAM no
-Linux utiliza `MemAvailable` em `/proc/meminfo` (telemetria do host, não
-uma quota de cgroup); Windows mantém CIM.
+`core/config.py` é a fonte dos defaults; `.env.example` documenta parte deles.
+Variáveis de processo podem sobrescrever `.env` da pasta de trabalho.
 
-### Validação nativa opcional
+| Variável | Default | Uso |
+|---|---|---|
+| `GGUF_FACTORY_ROOT` | diretório de trabalho atual | Isola `external`, `data`, `outputs` e `evals`. Crie a pasta antes do preflight. |
+| `HF_TOKEN` | vazio | Acesso a modelos privados/gated ou publicação autorizada. |
+| `LLAMA_CPP_COMMIT` | não fixado | Configure SHA completo de 40 caracteres para execução reproduzível. |
+| `CUDA_ARCHITECTURES` | `86` | Arquitetura CUDA da GPU; não suponha `86` em outro host. |
+| `CPU_THREADS` | `14` | Threads e paralelismo solicitado de compilação. |
+| `MIN_FREE_RAM_GB` | `8.0` | Guarda de memória RAM livre. |
+| `MIN_FREE_VRAM_MB` | `4096` | Guarda de VRAM livre (MiB). |
+| `MIN_FREE_DISK_GB` | `20.0` | Guarda mínima de espaço livre (não é estimador de pico). |
+| `NATIVE_EVAL_TIMEOUT_SECONDS` | `7200` | Timeout para cada subprocesso de qualidade/benchmark. |
+| `LOG_LEVEL`, `LOG_FORMAT` | `INFO`, `console` | Use `json` para logs estruturados. |
+| `API_HOST`, `API_PORT` | `127.0.0.1`, `8088` | Listener do control plane. |
+| `API_KEY`, `API_READ_KEY` | vazio | Chaves distintas de operador e leitor. |
+| `API_MAX_CONNECTIONS` | `16` | Conexões HTTP simultâneas. |
+| `API_MAX_PENDING_JOBS` | `32` | Jobs pendentes, incluindo ativos. |
+| `API_MAX_RETAINED_JOBS` | `10000` | Limite de histórico, sem expurgo automático. |
+| `LLAMA_API_KEY` | vazio | Chave independente do servidor de inferência. |
 
-A suíte portátil não baixa modelos nem executa GPU. O teste
-`tests/features/test_native_release_e2e.py` é opt-in e utiliza uma raiz
-temporária isolada. Ele executa aquisição por SHA, conversão, calibração
-externa, imatrix, Q4_K_M, empacotamento, avaliação, benchmark e gate,
-sem realizar upload. Requer GPU NVIDIA, CUDA/toolchain compatível, disco,
-rede para o Hub e o llama.cpp, um modelo pequeno suportado e corpora
-independentes suficientemente extensos. Configure:
+`HF_HUB_ENABLE_HF_TRANSFER=1` está no `.env.example`; o comportamento efetivo
+depende da versão instalada do SDK e do ambiente do processo. Não imprima
+`HF_TOKEN`, chaves ou o conteúdo de `.env`; nunca faça commit desses valores.
 
-- `GGUF_NATIVE_E2E=1`
-- `GGUF_E2E_REPO_ID`
-- `GGUF_E2E_MODEL_REVISION` (SHA completo de 40 caracteres)
-- `GGUF_E2E_LLAMA_COMMIT` (SHA completo de 40 caracteres)
-- `GGUF_E2E_CALIBRATION_FILE` e `GGUF_E2E_EVAL_FILE`
-- Opcionalmente `GGUF_E2E_MAX_KLD=0.10` e `GGUF_E2E_MIN_TOP_P=90`
+## Fluxo operacional
+
+Exemplo local de referência (PowerShell). Substitua os valores indicados pelos
+inputs aprovados e existentes. O `repo-id` abaixo é exemplo, não garantia de
+compatibilidade, acesso ou licença; comece com um modelo pequeno e uma revisão
+imutável. Use uma raiz de execução nova e isolada para experimentos, fora do
+checkout se quiser preservar os históricos rastreados em `evals/`. Configure explicitamente
+`GGUF_FACTORY_ROOT` se usar uma pasta diferente do checkout; crie-a e provisione os
+corpora no volume autorizado antes dos comandos.
 
 ```powershell
-uv run pytest --strict-markers -m hardware tests/features/test_native_release_e2e.py
+$ErrorActionPreference = 'Stop'
+# SHA completos, obtidos das fontes aprovadas; não use "main" neste ensaio.
+$env:LLAMA_CPP_COMMIT = '<40-character-llama-cpp-commit>'
+$ModelRevision = '<40-character-model-commit>'
+$RepoId = 'Qwen/Qwen2.5-3B-Instruct'
+$Slug = 'Qwen2.5-3B-Instruct'
+# Arquivos UTF-8 reais, distintos, dentro da raiz da fábrica.
+$Root = uv run --no-sync python -c 'from gguf_mlops_factory.core.config import settings; print(settings.GGUF_FACTORY_ROOT)'
+if ($LASTEXITCODE -ne 0 -or -not $Root) { throw 'Could not resolve factory root.' }
+$Root = $Root.Trim()
+$Calibration = Join-Path $Root 'data/calibration/calibration.txt'
+$Evaluation = Join-Path $Root 'data/calibration/evaluation.txt'
+
+uv run --no-sync gguf-mlops-factory preflight
+if ($LASTEXITCODE -ne 0) { throw 'Preflight failed.' }
+uv run --no-sync gguf-mlops-factory build-toolchain --pin-commit $env:LLAMA_CPP_COMMIT
+if ($LASTEXITCODE -ne 0) { throw 'Toolchain build failed.' }
+uv run --no-sync gguf-mlops-factory run --repo-id $RepoId --revision $ModelRevision --slug $Slug --outtype bf16 --quant Q4_K_M --external-corpus $Calibration
+if ($LASTEXITCODE -ne 0) { throw 'Pipeline failed.' }
 ```
 
-Não execute sem reservar os recursos e verificar a origem e licença do modelo.
-A aprovação exige que as métricas reais cumpram os critérios informados.
+**Pare a cada código de saída diferente de zero.** Em scripts PowerShell, teste
+`$LASTEXITCODE` após comandos nativos; em Bash, use `set -euo pipefail`. Não
+reduza as guardas de recursos para contornar uma falha. O `run` acima não faz upload.
+
+O comando retorna `outputs/<slug>-release/<build_id>/`. Obtenha o baseline do
+checkpoint, não de um caminho legado ou de um GGUF com nome parecido:
+
+```powershell
+$State = Get-Content -Raw (Join-Path $Root "data/state/$Slug.json") | ConvertFrom-Json
+$Bundle = $State.bundle_dir
+$Base = $State.base_gguf
+$Manifest = Get-Content -Raw (Join-Path $Bundle 'MANIFEST.json') | ConvertFrom-Json
+$Weights = @($Manifest.files | Where-Object { $_.role -eq 'weights' })
+```
+
+Verifique `run_fingerprint`, `model_revision`, `build_id`, a identidade do
+baseline e o inventário do manifesto antes de usar esses caminhos. A visão
+`data/state/<slug>.json` é a **última** execução; mantenha o checkpoint canônico
+`data/runs/<slug>/<fingerprint>/PIPELINE_STATE.json` associado ao build. Não
+prossiga se não for possível confirmar essa associação.
+
+```powershell
+if ($Weights.Count -eq 0) { throw 'No weight artifacts in release.' }
+foreach ($Weight in $Weights) {
+    $Model = Join-Path $Bundle $Weight.filename
+    uv run --no-sync gguf-mlops-factory eval-quality --base-model $Base --model $Model --eval-file $Evaluation --name $Slug --quant-type $Weight.quant_type --ctx-size 512
+    if ($LASTEXITCODE -ne 0) { throw 'Quality execution failed.' }
+    uv run --no-sync gguf-mlops-factory bench --model $Model --name $Slug --quant-type $Weight.quant_type --depth 0
+    if ($LASTEXITCODE -ne 0) { throw 'Benchmark execution failed.' }
+}
+uv run --no-sync gguf-mlops-factory registry show-manifest $Manifest.build_id
+if ($LASTEXITCODE -ne 0) { throw 'Manifest lookup failed.' }
+uv run --no-sync gguf-mlops-factory registry reconcile-releases
+if ($LASTEXITCODE -ne 0) { throw 'Release reconciliation failed.' }
+uv run --no-sync gguf-mlops-factory registry gate-release $Bundle --eval-file $Evaluation --ctx-size 512 --max-kld 0.05 --min-top-p 95
+if ($LASTEXITCODE -ne 0) { throw 'Release gate blocked or failed.' }
+```
+
+O gate deve retornar `pass` e código zero para todos os pesos. O relatório é
+separado do release. Um eventual upload, somente com aprovação do operador,
+licença verificada e destino controlado:
+
+```powershell
+uv run --no-sync gguf-mlops-factory registry gate-release $Bundle --eval-file $Evaluation --ctx-size 512 --max-kld 0.05 --min-top-p 95 --publish-repo org/repo
+```
+
+Repita exatamente o protocolo de avaliação (incluindo `--chunks`, se usado,
+`CPU_THREADS` e toolchain). O comando de upload refaz o gate. Não publique
+se os critérios falharem. Para um procedimento completo, incluindo Bash,
+execução E2E e tarefas de evolução, consulte o [runbook da Fase 8](docs/PHASE_8_LOCAL_AGENT.md).
+
+## Comandos da CLI
+
+Consulte `uv run --no-sync gguf-mlops-factory --help` e o `--help` de cada
+subcomando para os argumentos efetivamente expostos em `cli.py`.
+
+| Comando | Responsabilidade |
+|---|---|
+| `preflight` | Telemetria de NVIDIA, RAM, disco, `git`/`cmake`; inicializa diretórios locais. |
+| `build-toolchain` | Clona/fixa/compila/reutiliza o llama.cpp verificado. |
+| `run` | Pipeline completo, da aquisição à entrega local; upload legado opcional. |
+| `eval-quality` | Perplexidade (PPL), Mean KLD, Same Top-P e evidência do protocolo. |
+| `bench` | Observações de prompt/geração em tokens/s. |
+| `registry` | Importação, reconciliação, catálogo, perfis, gate e migração. |
+| `serve` | Inicia o `llama-server` (inferência). |
+| `serve-api` | API HTTP de catálogo e jobs (control plane). |
+
+### Toolchain verificado
+
+```powershell
+uv run --no-sync gguf-mlops-factory build-toolchain --pin-commit $env:LLAMA_CPP_COMMIT
+```
+
+Opções existentes: `--pin-commit`, `--fa-quants f16,q8_0,q4_0`,
+`--fa-all-quants`, `--force`, `--update`. `--update` executa Git pull
+fast-forward e invalida a reutilização; `--force` também força rebuild. Evite
+ambas em um ensaio de versão fixa. Um prefixo hexadecimal local de 7–40
+caracteres é aceito, mas para buscar uma revisão ausente use SHA completo.
+Sem pin da CLI vale `LLAMA_CPP_COMMIT`. Sem nenhum pin explícito, a revisão
+não fica fixada antecipadamente. A identidade é registrada depois do build.
+
+O build ativa CUDA, `GGML_NATIVE`, Flash Attention para os KV selecionados,
+`LLAMA_BUILD_TOOLS`, `LLAMA_BUILD_SERVER`, configura Release, desabilita testes,
+exemplos e curl. Verifica cinco binários essenciais: `llama-server`,
+`llama-quantize`, `llama-imatrix`, `llama-perplexity` e `llama-bench`
+(com `.exe` no Windows), além dos binários opcionais detectados. O stamp é
+`external/llama.cpp/build/.factory-toolchain.json`. Receitas legadas, divergentes
+ou sem stamp causam recompilação limpa do **diretório de build gerado**; arquivos
+rastreáveis do checkout modificado são preservados e a operação falha. Alterar
+configuração nativa ou receita pode mudar a identidade e invalidar caches.
+
+### Conversão, calibração e quantização
+
+`run` aceita `--repo-id`, `--revision`, `--slug`, `--outtype` (default `bf16`),
+`--quant` repetível, `--imatrix/--no-imatrix` (default habilitado),
+`--external-corpus`, `--publish-repo` e a guarda de RAM. Quantizações suportadas:
+`Q4_K_M`, `Q5_K_M`, `Q6_K`, `Q8_0`, `IQ3_XXS`, `IQ3_XS`, `IQ3_M`, `IQ4_NL`,
+`IQ4_XS`. Defaults: `Q4_K_M`, `Q5_K_M`, `Q8_0`; Q8_0 não recebe imatrix na
+quantização. O corpus sintético é fallback, não evidência de representatividade.
+
+As classes internas `ConversionOptions`, `ImatrixRecipe` e `QuantRecipe`
+modelam opções avançadas como divisão GGUF, parsing especial, DKL probe,
+`target_bpw`, `target_size`, tipos individuais de tensor e estado de busca.
+**Essas opções não são flags públicas de `run` na versão atual.** As ferramentas
+adicionais (`fit-params`, batched bench, split/merge, LoRA, completion) estão no
+adapter, sem comandos CLI dedicados. Não confunda suporte do adapter com
+suporte completo de ponta a ponta para cada arquitetura/modelo.
+
+### Qualidade e gate de release
+
+A avaliação chama `llama-perplexity` com logits do baseline e KLD para o modelo
+quantizado. Os logs ficam em `evals/quality.json`, e a evidência de um artefato
+resolvido sem ambiguidade também é registrada no SQLite. O cache está em
+`data/evaluation-cache/<fingerprint>/baseline.logits` e `identity.json`, com
+protocolo, SHA-256 e tamanho verificados. Identidade de baseline/corpus/target,
+logits, parâmetros e toolchain é verificada antes/depois; caches legados não
+comprovam identidade. Métricas ausentes/inválidas recebem `unknown`.
+
+`eval-quality` usa contexto 512 por padrão e thresholds KLD `--warn-kld 0.05`
+/ `--max-kld 0.10`. A execução do comando não equivale à aprovação: resultados
+`warn`, `fail` ou `unknown` podem ser registrados sem erro de processo.
+`registry gate-release` usa uma política independente (`--max-kld 0.05`,
+`--min-top-p 95`, `--max-ppl` opcional). Exige PPL válida e completa, Mean KLD e
+Same Top-P de cada peso, com observação compatível mais recente, hashes do bundle,
+corpus distinto da calibração registrada, baseline, parâmetros e toolchain
+correspondentes. Um hash diferente não demonstra independência estatística.
+Políticas devem ser estabelecidas antes das medições, não ajustadas para passar.
+
+`evals/gates/<build_id>/<report_id>.json` contém o relatório identificado por
+digest. O gate não modifica `MANIFEST.json`, `build_id` ou `validation_status`
+do build (`unvalidated` no pipeline). Não certifica capacidades funcionais,
+multimodalidade, tool calling, embeddings ou throughput. A publicação via
+`registry gate-release ... --publish-repo` é **opt-in** e bloqueada se não passar.
+`run --publish-repo` permanece **sem gate** por compatibilidade; não use esse
+atalho quando a política exigir qualificação prévia. O relatório não acompanha
+o bundle no upload, nem é uma atestação externa assinada.
+
+### Benchmark
+
+```powershell
+uv run --no-sync gguf-mlops-factory bench --model $Model --name $Slug --quant-type Q4_K_M --depth 0
+```
+
+Profundidades default: 0, 4096, 16384; `--depth` repetível permite teste menor.
+Prompt 512 tokens, geração 128, cinco repetições, `-ngl -1`, Flash Attention,
+KV cache q8_0 e threads configuradas. Cada profundidade exige medições válidas
+`pp` e `tg`; registre o protocolo e o hardware/driver observado para interpretar.
+`evals/benchmarks.json` e Registry schema 5 preservam as observações. Comparações
+modernas exigem protocolo correspondente e evidência disponível de hardware;
+não compare resultados legados ou ambientes distintos como regressões válidas.
+
+### Serving
+
+Use um GGUF específico após qualificação, em loopback:
+
+```powershell
+uv run --no-sync gguf-mlops-factory serve --model $Model --host 127.0.0.1 --port 8080 --ctx-size 2048
+```
+
+`serve` sem `--model` usa o roteador com `--models-dir` (default `outputs`),
+autoload e margem de VRAM 512 MiB. A porta default é 0 (automática), contexto 0
+(nativo), fit ativo, Flash Attention `on`, `q8_0` para KV, paralelismo `-1`,
+`ngram-mod`, cache local de prompts em `data/prompt-cache` (limite solicitado de
+4096 ao binário). Opções de draft externo (`-md`, `--draft-max`, `--draft-min`),
+`--spec-type`, `--mmproj`, `--chat-template-file`, etc. dependem do suporte da
+revisão do llama.cpp e do modelo. O roteador ainda não consulta aprovação do
+Registry/gate; não presuma que todos os arquivos em `outputs` sejam elegíveis.
+
+Chave de inferência: `LLAMA_API_KEY` via variável de ambiente. A CLI sinaliza
+bind externo sem chave, mas não o bloqueia no serving. Não exponha diretamente
+à Internet; use autenticação, TLS e firewall. O servidor de inferência não é a
+API de jobs. Serving não compartilha o lock de execução nativa do pipeline;
+impeça disputa de GPU com builds/eval/bench no mesmo host.
+
+## Identidade e integridade dos artefatos
+
+### Layout de execução
+
+| Caminho relativo à raiz da fábrica | Conteúdo |
+|---|---|
+| `external/llama.cpp/` | checkout nativo, `build/.factory-toolchain.json` |
+| `data/upstream/v2/<repo-hash>/<revision>/` | snapshot verificado de revisão fixa |
+| `data/runs/<slug>/<fingerprint>/` | intermediários e `PIPELINE_STATE.json` canônico |
+| `data/state/<slug>.json` | visão da última execução e compatibilidade de migração |
+| `data/release-staging/` | staging temporário no mesmo volume de outputs |
+| `outputs/<slug>-release/<build_id>/` | bundle v2 com GGUF, `MANIFEST.json`, `SHA256SUMS.json` |
+| `data/evaluation-cache/<fingerprint>/` | logits e metadados verificados |
+| `data/registry.sqlite3` | Registry local |
+| `data/jobs.sqlite3` | histórico/eventos de jobs da API |
+| `data/pipeline.lock` | lock exclusivo do pipeline, qualidade, benchmark e gate |
+| `evals/` | históricos JSON, gates e hipóteses de regras |
+
+`build_id` é `build-` + SHA-256 completo da proveniência/inventário do release;
+`run_fingerprint` é outra identidade (32 caracteres hex do hash canônico das
+entradas efetivas, versão 5 no pipeline atual). Não os intercambie. Os builds
+legados não são sobrescritos. O Publisher copia os arquivos, não usa hardlinks,
+verifica os hashes e promove o staging por rename. Se o bundle existe, verifica
+antes de reutilizar. Divergências não são reparadas por sobrescrita automática.
+
+### Snapshot de origem
+
+Refs mutáveis (branch/tag) são resolvidas para um SHA completo antes da aquisição.
+A fábrica verifica o inventário com tamanho e OID Git (SHA-1 de blob) para arquivos
+Git comuns, ou SHA-256 LFS, mais SHA-256 local dos bytes de todos os arquivos.
+Rejeita caminhos inseguros, colisões de nomes inclusive entre Windows/Linux,
+links/junções, extras, digest divergente e metadados insuficientes; `.cache/huggingface/`
+é excluído do inventário. Há uma tentativa de download forçado somente de
+arquivos ausentes/divergentes. Arquivos extras não são excluídos automaticamente.
+
+`upstream_snapshot_id` integra o fingerprint v5 (com ou sem imatrix), estado e
+manifesto, junto com o inventário remoto/local. A origem é revalidada após nova
+conversão e antes de publicar. Há custo de leitura sequencial dos pesos grandes,
+sem carregar todos os bytes em RAM. A confiança ainda depende dos metadados do
+Hub e do ambiente de execução; não há assinatura externa ou sandbox.
+
+### Corpus e receita de imatrix
+
+O corpus UTF-8 externo preserva bytes originais, o sintético é gravado em UTF-8.
+Origem, hash, tamanho, receita efetiva e parâmetros são capturados antes de
+identificar a execução. A seleção pela VRAM disponível ocorre uma vez:
+
+| VRAM livre (MiB) | Contexto | Camadas GPU solicitadas |
+|---:|---:|---:|
+| >= 10000 | 1024 | 99 |
+| 6000–9999 | 512 | 64 |
+| abaixo de 6000 | 256 | 32 |
+
+A guarda mínima de VRAM continua aplicável; os valores são parâmetros
+solicitados, não medições de offload real. Alterações de corpus/receita geram
+outra identidade; corromper intermediários invalida as etapas dependentes.
+Inputs e artefatos são revalidados antes de publicar. O fingerprint v5 incorpora
+também o snapshot upstream mesmo quando não usa imatrix.
+
+### Publicação remota
+
+O adapter verifica o bundle e publica em `builds/<build_id>/` em um commit
+condicionado ao SHA anterior de `main` **do repositório do modelo no Hub**.
+Um caminho já publicado é verificado, não sobrescrito; o inventário da versão
+resultante é reconsultado e a URL aponta para commit específico. A criação de
+repo pede privacidade por padrão; um repo preexistente preserva sua visibilidade.
+Confira destino e licença antes de upload. Não há registro durável do estado
+operacional da publicação remota, workflow de promoção ou rollback de aliases.
+O gate apenas retorna a URL ao usuário/log e registra aprovação local separada.
+Hashes e registro não substituem backup, armazenamento WORM ou atestação assinada.
+
+## Registry e Model Capability Catalog
+
+O Registry SQLite utiliza WAL e **schema 5**. Migra dados anteriores sem inventar
+proveniência. A entrega local registra o manifesto; uma reimportação v2 exige
+bundle completo, e v1 é aceito como metadado legado. Um build antigo sem evidência
+integral exige o manifesto original para reimportação compatível.
+
+```powershell
+uv run --no-sync gguf-mlops-factory registry import-manifest (Join-Path $Bundle 'MANIFEST.json')
+uv run --no-sync gguf-mlops-factory registry show-manifest $Manifest.build_id
+uv run --no-sync gguf-mlops-factory registry reconcile-releases
+uv run --no-sync gguf-mlops-factory registry migrate-history
+```
+
+Reconciliação sem `--repair` verifica bundles v2 no outputs configurado e informa
+`registered`, evidência ausente, conflitos, inválidos, ausentes ou localização
+desconhecida. A abertura do banco pode inicializar/migrar schema; não é auditoria
+estritamente read-only do banco. `--repair` é explícito: registra somente bundles
+íntegros compatíveis, não apaga ou sobrescreve conflitos e não publica novamente.
+Migração de histórico só correlaciona quando a resolução de artefato é inequívoca;
+observações antigas não passam retroativamente a comprovar gates.
+
+### Catálogo e perfis
+
+Exemplo de **declaração**, não de capacidade certificada:
+
+```powershell
+uv run --no-sync gguf-mlops-factory registry add-capability --model-id org/model --architecture llama --max-context 32768 --modalities text --quants Q4_K_M,Q5_K_M --vram Q4_K_M=7600,Q5_K_M=9000
+```
+
+Para registrar uma medição do peso exato (valores ilustrativos, substitua pelos
+observados):
+
+```powershell
+uv run --no-sync gguf-mlops-factory registry add-resource-profile --model-id org/model --quant Q4_K_M --artifact-id '<artifact_id>' --measured --vram-mb 7600 --context-size 8192 --gpu-name 'NVIDIA GeForce RTX 3060' --source manual
+```
+
+Consulte o catálogo com filtros no mesmo artefato e avaliação:
+
+```powershell
+uv run --no-sync gguf-mlops-factory registry search --modality text --min-context 8192 --max-vram-mb 8192 --quant Q4_K_M --max-mean-kld 0.05 --min-top-p 95 --require-registered-artifact --measured-vram-only --eval-file-sha256 '<corpus_sha256>' --eval-context-size 512
+```
+
+- `capability_scope` diferencia declaração de metadados; `available_quants` é
+  declarado manualmente, `registered_quants` corresponde aos pesos registrados.
+  `match_scope` distingue correspondências de declaração e artefato.
+- Os filtros de build, revisão, quantização, qualidade e recursos referem-se ao
+  mesmo artefato; filtros de qualidade também à mesma avaliação. `--build-id`,
+  `--model-revision`, `--build-validation-status`, `--baseline-sha256`,
+  `--evaluation-status` e `--gpu-name` permitem restringir evidência.
+- Sem pesos registrados, uma declaração pode atender consultas compatíveis;
+  `--require-registered-artifact` exclui esse caso. Registro não implica presença
+  física; faça reconciliação. O catálogo não infere capacidades pelo nome.
+- Perfis sem ID de artefato são estimados/legados no nível modelo/quantização;
+  `evidence_scope` distingue isso. Medições por artefato exigem GPU e contexto.
+  `--measured-vram-only` exige medição; contexto desconhecido não satisfaz um
+  contexto mínimo. O operador mede e cadastra; não há medição automática de VRAM
+  pelo catálogo. `matching_artifacts` e `matching_resource_profiles` mostram as
+  evidências correspondentes. A aprovação do gate não altera o status do build.
+
+## API, jobs e recuperação
+
+```powershell
+uv run --no-sync gguf-mlops-factory serve-api --host 127.0.0.1 --port 8088
+```
+
+Com chaves configuradas, o operador pode alterar jobs e o leitor pode consultar.
+`Authorization: Bearer ...` ou `X-API-Key` (não ambos). Sem chave, modo local
+loopback é permitido; bind externo exige chave de operador. Prefira configurar
+chaves por ambiente, nunca argumentos de processo. A API é para operadores
+confiáveis, não para Internet aberta: TLS, rate limit e autenticação externa
+por usuário/multi-tenant não são implementados.
+
+| Endpoint | Acesso com chaves |
+|---|---|
+| `GET /health` | Público, estado resumido |
+| `GET /ready`, `GET /metrics` | Leitor ou operador |
+| `GET /models`, `GET /jobs`, `GET /jobs/{job_id}` | Leitor ou operador |
+| `POST /catalog/query` | Leitor ou operador |
+| `POST /builds`, `POST /jobs/{job_id}/retry`, `POST /jobs/{job_id}/cancel` | Operador |
+
+`GET /models`, `GET /jobs`, `POST /catalog/query` aceitam paginação via
+`?offset=0&limit=100` (máximo 500); `count` é página, `total` é total. A consulta
+interna do catálogo ainda pode carregar todos os resultados. `/ready` verifica
+manager e bancos, não certifica CUDA, disco, rede ou capacidade de build.
+`/metrics` fornece agregados HTTP/jobs; contadores HTTP são reiniciados com o
+processo, histórico de jobs persiste. `X-Request-ID` e logs estruturados correlacionam
+requisições e jobs. Logs de API excluem headers/corpo/URL bruta; proteja logs
+locais e não use dados sensíveis em corpus/prompts.
+
+A API valida parâmetros de build, quantizações/revisões, rejeita propriedades
+JSON desconhecidas/ambíguas e payload acima de 1 MiB, não permite desativar
+guarda de RAM. Corpora externos devem ficar dentro de `data/api-corpora/`,
+`.txt` de até 64 MiB, inclusive em retries. Não é proteção contra um adversário
+com acesso de escrita local. Limites: 503 quando conexões ou histórico se
+esgotam, 429 quando a fila pendente atinge capacidade. Limite de histórico não
+é rotina de limpeza. Backups consistentes dos bancos são necessários.
+
+### Retomada e falhas
+
+- `serve-api` usa uma única instância por banco de jobs via lock de SO. Ao
+  reiniciar, jobs ativos/enfileirados tornam-se `interrupted` ou `cancelled`
+  quando havia pedido de cancelamento. Nada é disparado automaticamente.
+- Retry explícito cria ID com `parent_job_id`; se a origem já foi resolvida,
+  reutiliza o SHA. Receitas/corpus/toolchain alterados podem gerar outra execução.
+- Cancelamento enfileirado é imediato, ativo é cooperativo entre etapas. Uma
+  publicação concluída antes da observação do cancelamento continua bem-sucedida.
+  Falha de persistência fecha admissão de novos jobs.
+- Pipeline, qualidade, benchmark e gate compartilham `data/pipeline.lock`.
+  O lock dura a vida da operação, não deve ser removido. Não cobre comandos
+  independentes de toolchain/serving, raízes distintas nem processos órfãos.
+- Após interrupção, examine processos nativos antes do retry; a retomada do
+  fingerprint reaproveita apenas arquivos verificados. `reconcile-releases`
+  diagnostica inconsistências; `--repair` somente após revisão e backup.
+- O timeout nativo de qualidade/benchmark não supervisiona a árvore de filhos
+  de todas as etapas. Não existe recuperação distribuída nem rotina de expurgo.
+
+## Testes e validação
+
+| Comando | Escopo |
+|---|---|
+| `uv run --no-sync poe check-portable` | Ruff, mypy strict, pytest excluindo `hardware`; usado como gate portátil. |
+| `uv run --no-sync poe check-hardware` | Seleciona testes `hardware`; o E2E nativo precisa de opt-in adicional. |
+| `uv run --no-sync poe check` | Todos os testes, lint e tipos; pode falhar sem hardware adequado. |
+
+Os testes portáteis verificam contratos, integração local com SQLite, migrações,
+proveniência, cache, corrupção, concorrência, segurança da API e gates; chamadas
+nativas/Hub nessas verificações são simuladas quando necessário. Nomes de testes
+com `real` não garantem GPU ou acesso remoto. A CI usa Windows e Linux com
+Python 3.13 e lockfile. Os JSON históricos em `evals/` incluem observações
+anteriores ao protocolo moderno, algumas com PPL ausente; não são prova de
+qualificação do HEAD atual. Não sobrescreva essas fixtures/históricos ao validar.
+
+### E2E nativo opt-in
+
+`tests/features/test_native_release_e2e.py` executa aquisição por SHA, conversão,
+calibração externa, imatrix, Q4_K_M, empacotamento, avaliação, benchmark e gate,
+**sem upload**. Usa raiz temporária do pytest (pode recompilar/baixar do zero).
+Forneça corpora reais independentes, acesso, espaço, toolchain e modelo pequeno
+compatível. Se quiser escolher o volume temporário utilize `--basetemp` com
+um caminho **novo e exclusivo**, pois pytest pode removê-lo ao inicializar.
+
+Variáveis obrigatórias:
+
+| Variável | Valor |
+|---|---|
+| `GGUF_NATIVE_E2E` | `1` (sem isso, o teste é pulado) |
+| `GGUF_E2E_REPO_ID` | `org/model` aprovado |
+| `GGUF_E2E_MODEL_REVISION` | SHA de 40 caracteres do modelo |
+| `GGUF_E2E_LLAMA_COMMIT` | SHA de 40 caracteres do llama.cpp |
+| `GGUF_E2E_CALIBRATION_FILE` | Arquivo de calibração absoluto |
+| `GGUF_E2E_EVAL_FILE` | Arquivo de avaliação absoluto e independente |
+| `GGUF_E2E_MAX_KLD` | Opcional, default `0.10` |
+| `GGUF_E2E_MIN_TOP_P` | Opcional, default `90` |
+
+```powershell
+uv run --no-sync pytest --strict-markers -m hardware -rs tests/features/test_native_release_e2e.py
+```
+
+Exija que o teste tenha sido **executado e aprovado**, e não `skipped`. O teste
+E2E usa thresholds próprios, não os defaults do comando `registry gate-release`.
+O runbook da Fase 8 inclui preparação, coleta de evidência, ensaio manual e
+critérios de interrupção, incluindo como registrar bloqueios sem simular sucesso.
+
+## Estrutura do projeto
+
+```text
+src/gguf_mlops_factory/
+  core/         # settings, contratos, locks, hash/fs e evidência de release/avaliação
+  adapters/     # HF, integridade upstream, telemetria e llama_cpp modular
+  features/     # pipeline e estágios, empacotamento, qualidade e release gate
+  registry/     # SQLite, catálogo, matching, ingestão e reconciliação
+  api/          # HTTP local, política de entrada, jobs e job_store
+  evolution/    # benchmark comparável, regressões e destilação de hipóteses
+  cli.py        # comandos Typer
+  main.py       # entrypoint
+.github/
+  agents/       # instruções de especialistas locais (orquestrador, auditor etc.)
+  workflows/    # CI portátil
+tests/         # adaptadores, API, CLI, features, Registry e hardening
+docs/          # runbook da Fase 8
+evals/         # observações históricas (dados locais modernos podem ser gerados)
+```
+
+A destilação de regressões registra hipóteses em `evals/pending_rules.md`;
+`AGENTS.md` e módulos em `.github/skills/` só são escritos por chamadas
+explícitas dos helpers. Não promova automaticamente lições de uma única
+medição nem trate o mecanismo como autoalteração validada do código.
+
+## Roadmap e agentes
+
+| Entrega | Prioridade | Estado |
+|---|---|---|
+| 8.0 — inspeção do host e baseline portátil | P0 | Planejada |
+| 8.1 — validação nativa e coleta de evidência | P0 | Teste existente; execução local pendente |
+| 8.2 — lifecycle, aprovação, promoção e rollback | P0 | Planejada |
+| 8.3 — recibos e reconciliação de publicação remota | P1 | Planejada |
+| 8.4 — retenção e limpeza segura com dry-run | P1 | Planejada |
+| 8.5 — recuperação operacional e CI hardware opt-in | P1 | Planejada |
+
+**Agente local:** leia [docs/PHASE_8_LOCAL_AGENT.md](docs/PHASE_8_LOCAL_AGENT.md)
+e as regras de `.github/agents/`. Comece pela inspeção do ambiente, preserve a
+`main`, alterações do usuário e artefatos existentes. Execute apenas tarefas
+realmente autorizadas, sem downloads/compilações pesadas, publicação, expurgo ou
+alterações de sistema não aprovadas. Código, docstrings, testes, erros e commits
+em inglês; relatórios e comunicação em português do Brasil.
