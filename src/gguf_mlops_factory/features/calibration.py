@@ -115,6 +115,8 @@ def build_calibration_corpus(
     extra_blocks: list[str] | None = None,
     min_chars: int = 24576,
     external_corpus_path: Path | None = None,
+    *,
+    workspace_dir: Path | None = None,
 ) -> Path:
     try:
         model_slug = validate_slug(model_slug, label="model_slug")
@@ -124,7 +126,11 @@ def build_calibration_corpus(
     if not model_dir.exists() or not model_dir.is_dir():
         raise PipelineError(f"Model directory not found for calibration: {model_dir}")
 
-    cal_dir = settings.data_dir / "calibration"
+    cal_dir = (
+        workspace_dir / "calibration"
+        if workspace_dir is not None
+        else settings.data_dir / "calibration"
+    )
     cal_dir.mkdir(parents=True, exist_ok=True)
     corpus_path = cal_dir / f"{model_slug}_calibration.txt"
 

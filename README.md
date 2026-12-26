@@ -76,7 +76,7 @@ Gera e faz cache dos logits do modelo base (`BF16`/`F16`) em `data/interim/<nome
 ```powershell
 uv run gguf-mlops-factory eval-quality `
   --base-model data/interim/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-bf16.gguf `
-  --model outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf `
+  --model outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q8_0.gguf `
   --eval-file data/calibration/Qwen2.5-3B-Instruct_calibration.txt `
   --name Qwen2.5-3B-Instruct `
   --quant-type Q8_0 `
@@ -88,10 +88,20 @@ uv run gguf-mlops-factory eval-quality `
 Executa `llama-bench` com `-ngl -1 -fa on -ctk q8_0 -ctv q8_0` nas profundidades `-d 0`, `-d 4096` e `-d 16384` e registra `pp` e `tg` (tok/s) em `evals/benchmarks.json`:
 ```powershell
 uv run gguf-mlops-factory bench `
-  --model outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf `
+  --model outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q8_0.gguf `
   --name Qwen2.5-3B-Instruct `
   --quant-type Q8_0
 ```
+
+### Identidade de execução
+
+O comando `run` aceita `--revision` (branch, tag ou SHA completo do Hugging Face).
+Referências mutáveis são resolvidas para o SHA antes da aquisição, e o manifesto registra
+esse SHA. Os snapshots ficam em `data/upstream/v2/<repo-hash>/<revision>/` e os artefatos
+intermediários do pipeline em `data/runs/<slug>/<fingerprint>/`, sem reutilizar os diretórios
+legados de outras revisões. O bundle final permanece em `outputs/<slug>-release/`.
+Por enquanto, use slugs diferentes para publicar builds distintos, pois a publicação
+versionada por build ainda não está implementada.
 
 ### 6. Serving Inteligente em Modo Roteador (`serve`) — Papel 5
 Inicia o `llama-server.exe` em modo roteador com carregamento sob demanda (`--models-autoload`), despejo LRU por margem de VRAM (`--models-memory-margin 512`), porta automática (`--port 0`), contexto nativo (`-c 0`) protegido por auto-fit (`-fit on --fit-target 512 --fit-ctx 4096`), Flash Attention (`-fa on`), KV cache `q8_0` (`-ctk q8_0 -ctv q8_0`), slots unificados (`-np -1`), especulação `ngram-mod` e cache persistente em disco (`-cdisk data/prompt-cache --cache-disk-max-size 4096`):
@@ -100,7 +110,7 @@ uv run gguf-mlops-factory serve
 ```
 
 Opções úteis:
-- **Modelo específico:** `uv run gguf-mlops-factory serve -m outputs/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-Q8_0.gguf`
+- **Modelo específico:** `uv run gguf-mlops-factory serve -m outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q8_0.gguf`
 - **Modelos com camadas MTP nativas:** `uv run gguf-mlops-factory serve --spec-type draft-mtp,ngram-mod`
 - **Modelo draft externo:** `uv run gguf-mlops-factory serve -m modelo.gguf -md draft.gguf --draft-max 8 --draft-min 2`
 - **Limitar contexto manualmente:** `uv run gguf-mlops-factory serve -c 16384`

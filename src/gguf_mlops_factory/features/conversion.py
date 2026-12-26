@@ -45,6 +45,8 @@ def convert_hf_to_gguf(
     model_slug: str,
     outtype: str = "bf16",
     options: ConversionOptions | None = None,
+    *,
+    workspace_dir: Path | None = None,
 ) -> ConversionArtifacts:
     if not model_dir.exists() or not model_dir.is_dir():
         raise PipelineError(f"Upstream model directory not found: {model_dir}")
@@ -53,7 +55,11 @@ def convert_hf_to_gguf(
     adapter = LlamaCppAdapter()
     adapter.ensure_built()
 
-    work_dir = settings.data_dir / "interim" / model_slug
+    work_dir = (
+        workspace_dir / "interim"
+        if workspace_dir is not None
+        else settings.data_dir / "interim" / model_slug
+    )
     work_dir.mkdir(parents=True, exist_ok=True)
 
     base_out = work_dir / f"{model_slug}-{outtype.upper()}.gguf"

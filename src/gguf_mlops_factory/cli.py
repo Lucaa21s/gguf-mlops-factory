@@ -136,10 +136,14 @@ def cmd_run(
         bool,
         typer.Option("--enforce-ram-guard/--no-enforce-ram-guard"),
     ] = True,
+    revision: Annotated[
+        str, typer.Option("--revision", help="Hugging Face model ref or commit SHA.")
+    ] = "main",
 ) -> None:
     cfg = PipelineConfig(
         repo_id=repo_id,
         model_slug=slug,
+        revision=revision,
         outtype=outtype,
         quant_types=quant,
         use_imatrix=imatrix,
