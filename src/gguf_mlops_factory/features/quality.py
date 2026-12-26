@@ -152,7 +152,7 @@ def _baseline_logits(
         _verify_inputs({
             base_gguf: protocol.base_gguf_sha256, eval_file: protocol.eval_file_sha256,
         })
-        if adapter.get_build_identity() != identity or settings.CPU_THREADS != protocol.cpu_threads:
+        if adapter.get_build_identity() != identity or protocol.cpu_threads != settings.CPU_THREADS:
             raise PipelineError("Native toolchain or evaluation configuration changed.")
         digest = _digest(temporary)
         size = temporary.stat().st_size
@@ -222,7 +222,7 @@ def _evaluate_locked(
     _verify_inputs({
         base_gguf: base_sha, quant_gguf: quant_sha, eval_file: eval_sha, logits: logits_sha,
     })
-    if adapter.get_build_identity() != identity or settings.CPU_THREADS != baseline.cpu_threads:
+    if adapter.get_build_identity() != identity or baseline.cpu_threads != settings.CPU_THREADS:
         raise PipelineError("Native toolchain or evaluation configuration changed.")
     ppl, mean_kld, same_top_p = parse_perplexity_output(raw_output)
     metrics = QualityMetrics(ppl=ppl, mean_kld=mean_kld, same_top_p_pct=same_top_p)

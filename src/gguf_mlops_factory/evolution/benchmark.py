@@ -198,7 +198,7 @@ def _benchmark_locked(
     if (
         adapter.get_build_identity() != toolchain_build
         or compute_file_sha256(model_gguf) != artifact_sha
-        or settings.CPU_THREADS != cpu_threads
+        or cpu_threads != settings.CPU_THREADS
     ):
         raise PipelineError("Native toolchain, artifact or benchmark configuration changed.")
     if _hardware() != (gpu_name, driver_version):
