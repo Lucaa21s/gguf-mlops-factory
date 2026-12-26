@@ -39,6 +39,10 @@ class _InputError(ValueError):
     """Invalid external HTTP input."""
 
 
+class _BodyTooLarge(OverflowError):
+    """The declared request body exceeds the admission limit."""
+
+
 def _finite_float(value: str) -> float:
     result = float(value)
     if not math.isfinite(result):
@@ -196,11 +200,13 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
         if self.headers.get_all("Transfer-Encoding") or len(lengths) > 1:
             raise _InputError("Unsupported or ambiguous request framing.")
         raw_len = lengths[0] if lengths else "0"
+        if raw_len.startswith("-") and raw_len[1:].isascii() and raw_len[1:].isdecimal():
+            raise _InputError("Negative Content-Length header.")
         if not raw_len.isascii() or not raw_len.isdecimal() or len(raw_len) > 12:
             raise _InputError("Invalid Content-Length header.")
         length = int(raw_len)
         if length > _MAX_BODY_BYTES:
-            raise OverflowError("Request body exceeds maximum size of 1 MiB.")
+            raise _BodyTooLarge(f"Request body exceeds maximum size of {_MAX_BODY_BYTES} bytes.")
         if not length:
             return {}
         if self.command != "POST":
@@ -400,9 +406,9 @@ class _ControlPlaneHandler(BaseHTTPRequestHandler):
                 )
             except (JobStoreError, sqlite3.Error):
                 self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "Storage unavailable."})
-            except OverflowError:
+            except _BodyTooLarge as exc:
                 self._send_json(
-                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Request body too large."}
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": str(exc)}
                 )
             except _InputError as exc:
                 # Only fixed-message admission/parser errors reach here.
