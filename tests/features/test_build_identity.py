@@ -321,11 +321,12 @@ def test_fingerprint_tracks_corpus_and_effective_recipe() -> None:
 
     original = fingerprint(identity)
     assert original != fingerprint(identity.model_copy(update={"corpus_sha256": "b" * 64}))
-    for update in [
+    updates: list[dict[str, int | str | bool]] = [
         {"ctx_size": 1024}, {"n_gpu_layers": 32}, {"cpu_threads": 8},
         {"parse_special": False}, {"dkl_probe": True}, {"output_format": "dat"},
         {"chunks": 10}, {"no_ppl": True},
-    ]:
+    ]
+    for update in updates:
         changed_recipe = identity.imatrix_recipe.model_copy(update=update)
         changed = identity.model_copy(update={"imatrix_recipe": changed_recipe})
         assert original != fingerprint(changed)
