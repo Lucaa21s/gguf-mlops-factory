@@ -319,3 +319,59 @@ As estimativas e medições mínimas retornadas referem-se aos candidatos
 selecionados, enquanto `matching_resource_profiles` identifica os perfis que
 atendem às restrições. A API `POST /catalog/query` aceita os mesmos filtros
 por meio de `RegistryQuery`.
+
+
+## Recuperação de jobs e reconciliação de releases
+
+O comando `serve-api` persiste os jobs, solicitações de cancelamento, resultados
+e eventos em `data/jobs.sqlite3`, separado do Registry. Uma única instância
+possui o banco por vez, por meio de um lock do sistema operacional. O lock
+permanece até os workers ativos terminarem. Instâncias embutidas de
+`JobManager` podem optar pelo armazenamento persistente com `database_path`.
+
+Após uma interrupção do processo, jobs que estavam enfileirados ou executando
+são marcados `interrupted` (ou `cancelled` quando havia cancelamento
+explicitamente solicitado). Nenhum build é disparado automaticamente no
+reinício. Consulte `GET /jobs/<job_id>` e solicite
+`POST /jobs/<job_id>/retry` para criar uma nova tentativa, com ID próprio e
+`parent_job_id` apontando para a tentativa anterior. O endpoint
+`POST /builds` aceita também `revision`; a primeira execução registra o
+SHA de origem antes do pipeline e a tentativa seguinte reutiliza esse SHA
+quando disponível. Se ainda não existia SHA resolvido, a referência será
+resolvida na tentativa seguinte. Alterações no corpus, receitas ou toolchain
+podem resultar em outro fingerprint; não é uma promessa de replay bit a bit.
+
+O cancelamento de um job ainda enfileirado é imediato. Durante a execução é
+cooperativo; se a publicação terminou com sucesso antes do cancelamento surtir
+efeito, o resultado bem-sucedido e seu diretório são preservados. Em falha de
+persistência, o gerenciador deixa de aceitar jobs; uma retomada explícita pode
+ser necessária. Jobs anteriores à adoção da persistência não são recuperáveis.
+
+A execução do pipeline usa um lock exclusivo por raiz da fábrica para evitar
+duas execuções simultâneas sobre caches e checkpoints compartilhados. O estado
+canônico é armazenado em `data/runs/<slug>/<fingerprint>/PIPELINE_STATE.json`;
+`data/state/<slug>.json` permanece como visão da última execução e origem
+de migração compatível. Retomar um fingerprint anterior reaproveita somente
+os artefatos existentes e verificados pelo pipeline. O lock não gerencia
+processos nativos órfãos nem outros comandos que não executem o orquestrador.
+
+Verifique a consistência física dos releases v2 no diretório de outputs:
+
+```powershell
+uv run gguf-mlops-factory registry reconcile-releases
+```
+
+A auditoria verifica o inventário e os hashes dos bundles, compara-os com
+os registros e relata releases ausentes, corrompidos, conflitantes ou sem
+proveniência completa. Para registrar evidência ausente de um bundle íntegro,
+execute explicitamente:
+
+```powershell
+uv run gguf-mlops-factory registry reconcile-releases --repair
+```
+
+A reparação não apaga arquivos, não sobrescreve registros conflitantes nem
+publica novamente no Hub. A auditoria considera o layout versionado dentro
+do outputs configurado; arquivos legados ou bundles externos não são
+migrados automaticamente. A abertura do Registry pode inicializar ou migrar
+o schema, mas o modo sem `--repair` não registra releases.

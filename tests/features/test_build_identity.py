@@ -302,6 +302,15 @@ def test_pipeline_isolates_revisions_and_revalidates_cached_artifacts(
     assert Path(third["base_gguf"]) != second_base
     assert converter.call_count == 4
 
+    # Returning to an earlier fingerprint reuses its independent verified checkpoint.
+    current_revision[0] = MODEL_SHA
+    verify.return_value = identity
+    orchestrator.run()
+    resumed = json.loads(orchestrator.state_file.read_text(encoding="utf-8"))
+    assert resumed["run_fingerprint"] == first["run_fingerprint"]
+    assert converter.call_count == 4
+    assert quantizer.call_count == 4
+
 
 
 @pytest.mark.parametrize(
