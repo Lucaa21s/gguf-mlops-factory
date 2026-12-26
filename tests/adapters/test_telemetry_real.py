@@ -4,7 +4,6 @@ from gguf_mlops_factory.adapters.telemetry import SystemTelemetryAdapter
 from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import ResourceConstraintError
 
-
 pytestmark = pytest.mark.hardware
 
 
