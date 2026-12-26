@@ -7,10 +7,12 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
+from structlog.contextvars import bound_contextvars
 
 from gguf_mlops_factory.api.job_store import JobStore, JobStoreError
 from gguf_mlops_factory.core.exceptions import AppError
@@ -76,6 +78,14 @@ JobRunner = Callable[[BuildJob, threading.Event], str]
 _JOB_ADAPTER: TypeAdapter[BuildJob] = TypeAdapter(BuildJob)
 
 
+class JobCapacityError(JobStoreError):
+    """The bounded worker queue has reached capacity."""
+
+
+class JobHistoryCapacityError(JobStoreError):
+    """The retained history limit was reached; no records were removed."""
+
+
 class JobConflictError(ValueError):
     """The requested job transition is not valid."""
 
@@ -91,13 +101,22 @@ class JobManager:
 
     def __init__(
         self, runner: JobRunner | None = None, max_workers: int = 1, *,
-        database_path: Path | None = None,
+        database_path: Path | None = None, max_pending_jobs: int = 32,
+        build_policy: Callable[[BuildJob], None] | None = None,
+        max_retained_jobs: int | None = None,
     ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be at least 1.")
         if runner is None and max_workers != 1:
             raise ValueError("Native pipeline execution requires one worker per factory.")
+        if max_pending_jobs < 1:
+            raise ValueError("max_pending_jobs must be at least 1.")
+        if max_retained_jobs is not None and max_retained_jobs < 1:
+            raise ValueError("max_retained_jobs must be at least 1.")
+        self._max_retained_jobs = max_retained_jobs
+        self._max_pending_jobs = max_pending_jobs
         self._runner = runner
+        self._build_policy = build_policy
         self._lock = threading.RLock()
         self._jobs: dict[str, BuildJob] = {}
         self._cancel_events: dict[str, threading.Event] = {}
@@ -145,7 +164,10 @@ class JobManager:
                 for event in self._cancel_events.values():
                     event.set()
                 raise
+        previous = self._jobs.get(job.job_id)
         self._jobs[job.job_id] = job
+        if previous is None or previous.status != job.status:
+            logger.info("job_state_changed", job_id=job.job_id, status=job.status)
 
     def _check_accepting(self) -> None:
         if self._closed or self._storage_failed:
@@ -159,6 +181,12 @@ class JobManager:
 
     def _enqueue(self, job: BuildJob) -> BuildJob:
         self._check_accepting()
+        if self._max_retained_jobs is not None and len(self._jobs) >= self._max_retained_jobs:
+            raise JobHistoryCapacityError("Retained job history limit reached.")
+        if len(self._futures) >= self._max_pending_jobs:
+            raise JobCapacityError("Job queue capacity reached.")
+        if self._build_policy is not None:
+            self._build_policy(job)
         self._record_event(job, "queued", f"Queued build for {job.repo_id} ({job.model_slug})")
         self._commit(job)
         event = threading.Event()
@@ -202,7 +230,9 @@ class JobManager:
         with self._lock:
             return self._enqueue(job)
 
-    def retry(self, job_id: str) -> BuildJob | None:
+    def retry(
+        self, job_id: str, *, admission_check: Callable[[BuildJob], None] | None = None,
+    ) -> BuildJob | None:
         """Create a separate attempt; reuse a recorded source commit when available."""
         with self._lock:
             original = self._jobs.get(job_id)
@@ -227,6 +257,8 @@ class JobManager:
                 revision=original.revision, resolved_revision=original.resolved_revision,
                 parent_job_id=original.job_id,
             )
+            if admission_check is not None:
+                admission_check(job)
             return self._enqueue(job)
 
     def shutdown(self, wait: bool = False) -> None:
@@ -246,7 +278,7 @@ class JobManager:
                     try:
                         self._commit(job)
                     except JobStoreError:
-                        logger.exception("job_shutdown_persistence_failed", job_id=job_id)
+                        logger.error("job_shutdown_persistence_failed", job_id=job_id)
                         break
                     self._cancel_events[job_id].set()
         self._executor.shutdown(wait=wait, cancel_futures=not wait)
@@ -276,9 +308,10 @@ class JobManager:
 
     def _run_worker(self, job_id: str, cancel_event: threading.Event) -> None:
         try:
-            self._execute(job_id, cancel_event)
+            with bound_contextvars(job_id=job_id):
+                self._execute(job_id, cancel_event)
         except JobStoreError:
-            logger.exception("build_job_persistence_failed", job_id=job_id)
+            logger.error("build_job_persistence_failed", job_id=job_id)
         finally:
             with self._lock:
                 self._cancel_events.pop(job_id, None)
@@ -296,7 +329,10 @@ class JobManager:
         # The runner receives a detached snapshot, not the manager's mutable state.
         try:
             runner = self._runner or self._run_pipeline
-            bundle_dir = runner(copy.deepcopy(job), cancel_event)
+            detached = copy.deepcopy(job)
+            if self._build_policy is not None:
+                self._build_policy(detached)
+            bundle_dir = runner(detached, cancel_event)
         except JobStoreError:
             raise
         except InterruptedError:
@@ -309,7 +345,7 @@ class JobManager:
                 self._record_event(job, job.status, "Pipeline execution interrupted.")
                 self._commit(job)
         except Exception as exc:
-            logger.exception("build_job_failed", job_id=job_id, error_type=type(exc).__name__)
+            logger.error("build_job_failed", job_id=job_id, error_type=type(exc).__name__)
             with self._lock:
                 job = copy.deepcopy(self._jobs[job_id])
                 job.status = "failed"
@@ -334,6 +370,43 @@ class JobManager:
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
             return [job.to_dict() for job in self._jobs.values()]
+
+    def list_jobs_page(self, offset: int, limit: int) -> tuple[list[dict[str, Any]], int]:
+        """Return only the requested snapshots, in insertion order."""
+        with self._lock:
+            return [
+                job.to_dict() for job in islice(self._jobs.values(), offset, offset + limit)
+            ], len(self._jobs)
+
+    def operational_snapshot(self) -> dict[str, Any]:
+        """Return fixed-cardinality metrics without serializing job histories."""
+        with self._lock:
+            counts = dict.fromkeys(
+                ("queued", "running", "succeeded", "failed", "cancelled", "interrupted"), 0
+            )
+            for job in self._jobs.values():
+                counts[job.status] += 1
+            return {
+                "jobs_by_status": counts,
+                "pending_futures": len(self._futures),
+                "max_pending_jobs": self._max_pending_jobs,
+                "retained_jobs": len(self._jobs),
+                "max_retained_jobs": self._max_retained_jobs,
+                "accepting": not self._closed and not self._storage_failed,
+                "storage_available": not self._storage_failed,
+            }
+
+    def ready(self) -> bool:
+        """Check manager lifecycle and read access, not GPU readiness or free capacity."""
+        with self._lock:
+            if self._closed or self._storage_failed:
+                return False
+            if self._store is not None:
+                try:
+                    self._store.check_readable()
+                except JobStoreError:
+                    return False
+            return True
 
     def active_count(self) -> int:
         with self._lock:

@@ -79,5 +79,12 @@ class JobStore:
             snapshots.append(snapshot)
         return snapshots
 
+    def check_readable(self) -> None:
+        """Exercise the actual database without modifying snapshots."""
+        if not self.path.is_file():
+            raise JobStoreError("Job database is missing.")
+        with self._connect() as connection:
+            connection.execute("SELECT job_id FROM jobs LIMIT 1").fetchone()
+
     def close(self) -> None:
         self._lease.close()

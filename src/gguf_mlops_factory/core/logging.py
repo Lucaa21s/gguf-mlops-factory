@@ -4,7 +4,7 @@ import sys
 import structlog
 
 
-def setup_logging(log_level: str = "INFO") -> None:
+def setup_logging(log_level: str = "INFO", log_format: str = "console") -> None:
     level = getattr(logging, log_level.upper(), logging.INFO)
     logging.basicConfig(
         format="%(message)s",
@@ -16,7 +16,8 @@ def setup_logging(log_level: str = "INFO") -> None:
             structlog.contextvars.merge_contextvars,
             structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso"),
-            structlog.dev.ConsoleRenderer(),
+            structlog.processors.JSONRenderer()
+            if log_format == "json" else structlog.dev.ConsoleRenderer(),
         ],
         wrapper_class=structlog.make_filtering_bound_logger(level),
         context_class=dict,

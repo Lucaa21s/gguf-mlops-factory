@@ -375,3 +375,65 @@ publica novamente no Hub. A auditoria considera o layout versionado dentro
 do outputs configurado; arquivos legados ou bundles externos não são
 migrados automaticamente. A abertura do Registry pode inicializar ou migrar
 o schema, mas o modo sem `--repair` não registra releases.
+
+## Segurança e operação da API
+
+O control plane é destinado a operadores confiáveis. Por padrão, escuta em
+`127.0.0.1:8088`; binds fora do loopback exigem `API_KEY`. Configure uma chave
+de operador longa e aleatória via ambiente (não por argumento de linha de
+comando, que pode aparecer na lista de processos). Opcionalmente, configure
+`API_READ_KEY`, distinta da primeira, para acesso somente de leitura. As duas
+aceitam `Authorization: Bearer ...` **ou** `X-API-Key`, não ambos simultaneamente.
+O modo local sem chave permanece disponível para desenvolvimento.
+
+| Endpoint | Acesso com chaves configuradas |
+|---|---|
+| GET /health | Público; estado resumido |
+| GET /ready, GET /metrics | Leitor ou operador |
+| GET /models, GET /jobs, GET /jobs/{job_id} | Leitor ou operador |
+| POST /catalog/query | Leitor ou operador |
+| POST /builds, POST /jobs/{job_id}/retry, POST /jobs/{job_id}/cancel | Operador |
+
+Use proxy reverso com TLS, firewall e limites de taxa e de duração de conexão
+para acesso remoto; a API stdlib não implementa TLS, identidade por usuário,
+isolamento multi-tenant ou rate limit por IP. Não exponha o listener HTTP
+diretamente à Internet. Em modo autenticado, detalhes de carga saem de
+`/health` e ficam em `/metrics`. As listas `/models`, `/jobs` e
+`/catalog/query` aceitam `?offset=0&limit=100` (máximo 500 por página);
+`count` é o tamanho da página e `total` é o número de resultados. A paginação
+do catálogo limita a resposta, mas não evita a leitura integral da consulta
+interna ao Registry.
+
+A API rejeita propriedades de build desconhecidas, quantizações não suportadas,
+JSON ambíguo, revisões inválidas, payloads maiores que 1 MiB e desativação da
+proteção de RAM. Para corpus externos, provisionar apenas arquivos `.txt` não
+sensíveis em `data/api-corpora/` (máximo 64 MiB por arquivo). O caminho pode
+ser relativo à pasta ou absoluto, desde que resolva dentro dela. A política
+também é aplicada a retries e novamente antes do worker da CLI iniciar.
+A pasta deve permanecer sob controle do operador; a API não protege contra
+um adversário com acesso local de escrita ou substituições durante a execução.
+O comando local `run` mantém suas opções existentes.
+
+Os limites configuráveis incluem:
+- `API_MAX_CONNECTIONS=16`: excesso de conexões recebe 503 antes de criar thread.
+- `API_MAX_PENDING_JOBS=32`: trabalhos pendentes (incluindo execução) recebem
+  429 quando a capacidade se esgota.
+- `API_MAX_RETAINED_JOBS=10000`: a CLI recusa novos jobs com 503 ao alcançar o
+  limite de histórico; não apaga tentativas, releases ou evidências existentes.
+
+O limite de histórico é uma política conservadora de retenção, não uma rotina
+de expurgo. Monitore a capacidade, ajuste-a conforme recursos e mantenha backups
+consistentes dos bancos SQLite com a API parada. Arquivamento seletivo, expurgo,
+quotas por usuário e armazenamento distribuído não são implementados.
+
+`/ready` verifica se o gerenciador está ativo e se os bancos são legíveis;
+não garante GPU, espaço em disco, conectividade com o Hub ou capacidade
+de aceitar um novo build. `/metrics` fornece contagens de status HTTP agregadas
+por classe, rejeições de conexões e contagens de jobs por estado/capacidade
+sem IDs de usuário ou modelo. Os contadores HTTP são reiniciados com o processo;
+o histórico de jobs é persistido. As respostas incluem `X-Request-ID`.
+Configure `LOG_FORMAT=json` para logs estruturados; os logs de API não incluem
+headers, corpo ou URL bruta e correlacionam submissões e retries pelo ID de job.
+As mensagens de falha da API não incluem exceções internas de armazenamento.
+Proteja também os logs de pipeline e os arquivos locais; não são um sandbox
+para modelos ou executáveis de origem desconhecida.
