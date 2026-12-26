@@ -180,7 +180,18 @@ def _hash_file(root: Path, relative: str, expected_size: int, *, git_blob: bool)
         if before.st_size != expected_size:
             raise SnapshotFileMismatch(f"Upstream file size mismatch: {relative}")
         with path.open("rb") as stream:
-            if _stat_signature(os.fstat(stream.fileno())) != _stat_signature(before):
+            opened = os.fstat(stream.fileno())
+            path_opened = path.lstat()
+            # Windows path and handle stat APIs can report different timestamp precision
+            # or file identifiers. Compare each source against itself across the read.
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or not stat.S_ISREG(path_opened.st_mode)
+                or opened.st_size != expected_size
+                or path_opened.st_size != expected_size
+                or not os.path.samestat(before, path_opened)
+                or (os.name != "nt" and _stat_signature(opened) != _stat_signature(before))
+            ):
                 raise AdapterError(f"Upstream file changed before hashing: {relative}")
             total = 0
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -191,8 +202,9 @@ def _hash_file(root: Path, relative: str, expected_size: int, *, git_blob: bool)
             after = os.fstat(stream.fileno())
         if (
             total != expected_size
-            or _stat_signature(after) != _stat_signature(before)
-            or _stat_signature(path.lstat()) != _stat_signature(before)
+            or _stat_signature(after) != _stat_signature(opened)
+            or _stat_signature(path.lstat()) != _stat_signature(path_opened)
+            or _is_link(path)
         ):
             raise AdapterError(f"Upstream file changed while hashing: {relative}")
     except FileNotFoundError as exc:

@@ -1,4 +1,6 @@
 import hashlib
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -268,3 +270,29 @@ def test_linked_cache_directory_is_rejected_before_download(
     assert not list(outside.iterdir())
     download.assert_not_called()
     repair.assert_not_called()
+
+
+
+def test_handle_mutation_during_hash_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = b"source"
+    (tmp_path / "config.json").write_bytes(content)
+    expected = parse_hub_files([_sibling("config.json", content)])
+    real_fstat = os.fstat
+    calls = 0
+
+    def changing_fstat(fd: int) -> os.stat_result:
+        nonlocal calls
+        value = real_fstat(fd)
+        calls += 1
+        if calls == 2:
+            # Simulate an observed size change while the file descriptor is open.
+            fields = list(value)
+            fields[stat.ST_SIZE] += 1
+            return os.stat_result(fields)
+        return value
+
+    monkeypatch.setattr(os, "fstat", changing_fstat)
+    with pytest.raises(AdapterError, match="changed while hashing"):
+        verify_downloaded_snapshot(tmp_path, REPO, REVISION, expected)
