@@ -25,6 +25,8 @@ def generate_imatrix(
     output_format: str = "gguf",
     no_ppl: bool = False,
     chunks: int | None = None,
+    *,
+    workspace_dir: Path | None = None,
 ) -> Path:
     if not model_gguf.exists():
         raise PipelineError(f"Base GGUF file not found for imatrix: {model_gguf}")
@@ -35,7 +37,11 @@ def generate_imatrix(
     gpu, _ = telemetry.verify_headroom(enforce_ram_guard=False)
     ctx_size, n_gpu_layers = _select_imatrix_ctx_and_layers(gpu["free_vram_mb"])
 
-    out_dir = settings.data_dir / "interim" / model_slug
+    out_dir = (
+        workspace_dir / "interim"
+        if workspace_dir is not None
+        else settings.data_dir / "interim" / model_slug
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     ext = "imatrix.gguf" if output_format == "gguf" else "imatrix"
     out_imatrix = out_dir / f"{model_slug}.{ext}"

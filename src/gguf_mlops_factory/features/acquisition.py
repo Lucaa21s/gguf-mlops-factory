@@ -5,6 +5,11 @@ from gguf_mlops_factory.core.exceptions import PipelineError
 from gguf_mlops_factory.core.logging import logger
 
 
+def resolve_model_revision(repo_id: str, revision: str = "main") -> str:
+    """Return the immutable source revision used by the pipeline."""
+    return HfHubAdapter().resolve_revision(repo_id=repo_id, revision=revision)
+
+
 def acquire_model(repo_id: str, revision: str = "main") -> Path:
     hub = HfHubAdapter()
     local_dir = hub.download_model(repo_id=repo_id, revision=revision)
