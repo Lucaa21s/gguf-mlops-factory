@@ -191,6 +191,7 @@ def test_capability_upsert_replaces_estimated_profiles(store: RegistryStore) -> 
         model_id="org/text-model",
         architecture="llama",
         max_context=8192,
+        available_quants=("Q4_K_M",),
         estimated_vram_mb={"Q4_K_M": 7000},
     )
     store.upsert_capability(capability)
@@ -312,6 +313,14 @@ def test_schema_v1_migrates_to_current_version(tmp_path: Path) -> None:
                 llama_cpp_commit TEXT,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE artifacts (artifact_id TEXT PRIMARY KEY);
+            CREATE TABLE evaluations (eval_id TEXT PRIMARY KEY);
+            CREATE TABLE capabilities (model_id TEXT PRIMARY KEY);
+            CREATE TABLE resource_profiles (
+                profile_id INTEGER PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                quant_type TEXT NOT NULL
+            );
             PRAGMA user_version = 1;
             """
         )
@@ -328,7 +337,7 @@ def test_schema_v1_migrates_to_current_version(tmp_path: Path) -> None:
         parent_table = connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='parent_artifacts'"
         ).fetchone()
-    assert version == 3
+    assert version == 4
     assert index is not None
     assert {"llama_cpp_commit", "python_version", "cuda_arch"} <= columns
     assert parent_table is not None
@@ -339,6 +348,7 @@ def test_vram_profile_respects_context_size(store: RegistryStore) -> None:
             model_id="org/context-model",
             architecture="llama",
             max_context=32768,
+            available_quants=("Q4_K_M",),
         )
     )
     store.add_resource_profile(
@@ -359,6 +369,7 @@ def test_catalog_separates_estimated_and_measured_vram(store: RegistryStore) -> 
             model_id="org/resource-model",
             architecture="llama",
             max_context=8192,
+            available_quants=("Q4_K_M",),
             estimated_vram_mb={"Q4_K_M": 7000},
         )
     )

@@ -230,7 +230,7 @@ A publicação local registra automaticamente o `MANIFEST.json` no banco
 `data/registry.sqlite3`. Manifestos já existentes podem ser importados explicitamente:
 
 ```powershell
-uv run gguf-mlops-factory registry import-manifest .\outputs\model-release\MANIFEST.json
+uv run gguf-mlops-factory registry import-manifest .\outputs\model-release\<build_id>\MANIFEST.json
 ```
 
 Registre metadados funcionais e estimativas de memória:
@@ -267,11 +267,55 @@ Migre históricos legados quando os artefatos puderem ser resolvidos sem ambigui
 uv run gguf-mlops-factory registry migrate-history
 ```
 
-O catálogo não infere capacidades a partir do nome do modelo. Os metadados funcionais
-são cadastrados explicitamente. Métricas de qualidade são associadas ao SHA-256 do
-artefato e, quando a consulta combina quantização e qualidade, ambos os filtros precisam
-corresponder ao mesmo artefato. Estimativas de VRAM são identificadas como estimativas;
-perfis medidos podem ser registrados separadamente. Para evitar comparações de qualidade
-entre protocolos diferentes, as consultas também aceitam SHA-256 do corpus e baseline,
-além do contexto de avaliação. Os resultados incluem os artefatos e avaliações que
-efetivamente satisfizeram os filtros.
+O Registry usa o schema SQLite v4. A migração preserva registros anteriores e
+não inventa evidência ausente: o manifesto completo de um build já existente só
+fica disponível após a reimportação do original, compatível com os dados
+anteriores. Novas publicações preservam o manifesto integral, incluindo
+toolchain, calibração, snapshot upstream e inventário.
+
+```powershell
+uv run gguf-mlops-factory registry show-manifest <build_id>
+```
+
+O catálogo não infere capacidades a partir do nome do modelo. Os metadados
+funcionais são declarações no nível do modelo (`capability_scope`), não
+certificações de cada build. `available_quants` contém a declaração manual e
+`registered_quants` contém as quantizações dos pesos registrados. Se existirem
+pesos registrados, os filtros de quantização, qualidade e VRAM selecionam
+artefatos concretos; sem pesos, somente a declaração do modelo pode satisfazer
+consultas compatíveis. O campo `match_scope` distingue esses casos. Use
+`--require-registered-artifact` para excluir declarações sem artefato, e
+`--build-id`, `--model-revision` ou `--build-validation-status` para restringir
+a versão. Registro não garante que o arquivo ainda exista no disco.
+
+Registre uma medição de memória de um artefato específico (o ID completo é
+retornado em `matching_artifacts`):
+
+```powershell
+uv run gguf-mlops-factory registry add-resource-profile `
+  --model-id org/model `
+  --quant Q4_K_M `
+  --artifact-id <artifact_id> `
+  --measured `
+  --vram-mb 7600 `
+  --context-size 8192 `
+  --gpu-name "NVIDIA GeForce RTX 3060" `
+  --source manual
+```
+
+Uma medição antiga sem ID continua armazenada no nível do modelo/quantização,
+mas não comprova a VRAM de um build específico. Perfis estimados nesse nível
+continuam utilizáveis, identificados pelo campo `evidence_scope`. Medições
+vinculadas a artefatos exigem GPU e contexto explícitos. O filtro
+`--measured-vram-only` exige uma medição mesmo sem limite de VRAM;
+`--gpu-name` restringe a GPU. Uma medição com contexto desconhecido não satisfaz
+um contexto mínimo explícito. A medição é cadastrada pelo operador; o catálogo
+não mede VRAM automaticamente.
+
+Os filtros de qualidade, versão e perfis de recursos são correlacionados ao
+mesmo artefato. Os filtros de qualidade também precisam corresponder à mesma
+avaliação (incluindo corpus, baseline e contexto, quando informados).
+As estimativas e medições mínimas retornadas referem-se aos candidatos
+selecionados, enquanto `matching_resource_profiles` identifica os perfis que
+atendem às restrições. A API `POST /catalog/query` aceita os mesmos filtros
+por meio de `RegistryQuery`.

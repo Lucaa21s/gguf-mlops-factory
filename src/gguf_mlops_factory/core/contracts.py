@@ -293,6 +293,11 @@ class RegistryQuery(BaseModel):
     min_context: int | None = Field(default=None, gt=0)
     max_vram_mb: int | None = Field(default=None, gt=0)
     measured_vram_only: bool = False
+    gpu_name: str | None = None
+    require_registered_artifact: bool = False
+    build_id: str | None = None
+    model_revision: str | None = None
+    build_validation_status: ValidationStatus | None = None
     quant_types: tuple[str, ...] = ()
     max_mean_kld: float | None = Field(default=None, ge=0)
     min_same_top_p_pct: float | None = Field(default=None, ge=0, le=100)
