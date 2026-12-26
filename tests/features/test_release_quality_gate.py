@@ -25,7 +25,11 @@ from gguf_mlops_factory.core.fs import compute_file_sha256
 from gguf_mlops_factory.core.locking import FileLease
 from gguf_mlops_factory.core.release import verify_release_bundle
 from gguf_mlops_factory.features.publisher import package_and_publish
-from gguf_mlops_factory.features.quality import compute_eval_fingerprint, evaluate_quant_quality
+from gguf_mlops_factory.features.quality import (
+    compute_eval_fingerprint,
+    evaluate_quant_quality,
+    parse_perplexity_output,
+)
 from gguf_mlops_factory.features.release_gate import GatePolicy, check_release_quality, gate_release
 from gguf_mlops_factory.registry import RegistryStore
 
@@ -277,3 +281,9 @@ def test_gate_rejects_physical_artifact_tampering(scenario: Scenario) -> None:
     (scenario.bundle / "demo-Q8_0.gguf").write_bytes(b"tampered")
     with pytest.raises(PipelineError, match="Release verification failed"):
         check_release_quality(scenario.bundle, scenario.registry, scenario.policy)
+
+
+
+def test_quality_parser_prefers_quantized_metric_and_rejects_invalid_final_value() -> None:
+    output = "Final estimate: PPL = 7.5\nMean PPL(Q): nan\nMean KLD: 1e-2\nSame top p: 101 %"
+    assert parse_perplexity_output(output) == (None, 0.01, None)

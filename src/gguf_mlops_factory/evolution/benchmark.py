@@ -129,9 +129,13 @@ def _parse_benchmark(
         else:
             raise PipelineError("Unexpected llama-bench workload.")
         speed = rec.get("avg_ts")
-        if (
-            type(speed) not in (int, float) or not math.isfinite(speed) or speed <= 0
-        ):
+        if isinstance(speed, bool) or not isinstance(speed, (int, float)):
+            raise PipelineError("Invalid llama-bench throughput.")
+        try:
+            numeric_speed = float(speed)
+        except OverflowError as exc:
+            raise PipelineError("Invalid llama-bench throughput.") from exc
+        if not math.isfinite(numeric_speed) or numeric_speed <= 0:
             raise PipelineError("Invalid llama-bench throughput.")
         bucket = grouped.setdefault(depth, {})
         if kind in bucket:

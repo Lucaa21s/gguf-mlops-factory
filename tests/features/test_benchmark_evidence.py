@@ -30,6 +30,7 @@ def _records() -> list[dict[str, Any]]:
 @pytest.mark.parametrize("records", [
     [], {}, _records()[:1], _records() + _records(),
     [_records()[0] | {"avg_ts": float("nan")}, _records()[1]],
+    [_records()[0] | {"avg_ts": 10**400}, _records()[1]],
     [_records()[0] | {"n_prompt": 100}, _records()[1]],
     [_records()[0] | {"n_depth": 2}, _records()[1]],
 ])
@@ -75,7 +76,9 @@ def test_modern_regression_does_not_compare_different_protocols() -> None:
         protocol_fingerprint="protocol-a",
     )
     recent: BenchmarkEntry = old.copy()
-    recent.update(pp_tok_s=50, tg_tok_s=50, protocol_fingerprint="protocol-b")
+    recent["pp_tok_s"] = 50
+    recent["tg_tok_s"] = 50
+    recent["protocol_fingerprint"] = "protocol-b"
     with patch("gguf_mlops_factory.evolution.benchmark.distill_lesson_to_agents") as distill:
         _check_regression_and_distill([old], [recent])
         distill.assert_not_called()

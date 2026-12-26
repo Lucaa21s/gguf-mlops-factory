@@ -83,9 +83,10 @@ def _metric(pattern: re.Pattern[str], output: str, minimum: float, maximum: floa
 
 def parse_perplexity_output(raw_output: str) -> tuple[float | None, float | None, float | None]:
     """Parse decimal/scientific notation; reject out-of-range or missing observations."""
-    ppl = _metric(_MEAN_PPL_Q_RE, raw_output, 0, math.inf)
-    if ppl is None:
-        ppl = _metric(_PPL_RE, raw_output, 0, math.inf)
+    ppl_pattern = (
+        _MEAN_PPL_Q_RE if re.search(r"Mean\s+PPL\(Q\):", raw_output) else _PPL_RE
+    )
+    ppl = _metric(ppl_pattern, raw_output, 0, math.inf)
     return (
         ppl if ppl is not None and ppl > 0 else None,
         _metric(_MEAN_KLD_RE, raw_output, 0, math.inf),
