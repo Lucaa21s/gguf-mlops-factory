@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import NotRequired, Protocol, TypedDict, runtime_checkable
+from typing import Any, NotRequired, Protocol, TypedDict, runtime_checkable
 
 
 class GpuMetrics(TypedDict):
@@ -31,6 +31,8 @@ class BenchmarkEntry(TypedDict):
     pp_tok_s: float
     tg_tok_s: float
     llama_cpp_build_id: NotRequired[str]
+    protocol: NotRequired[dict[str, Any]]
+    protocol_fingerprint: NotRequired[str]
 
 
 @runtime_checkable

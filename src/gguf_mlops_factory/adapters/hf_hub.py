@@ -161,10 +161,15 @@ class HfHubAdapter:
         verify_downloaded_snapshot(bundle_dir, repo_id, revision, expected)
         return True
 
-    def upload_bundle(self, bundle_dir: Path, repo_id: str, private: bool = True) -> str:
+    def upload_bundle(
+        self, bundle_dir: Path, repo_id: str, private: bool = True,
+        *, expected_build_id: str | None = None,
+    ) -> str:
         """Publish one complete version using a compare-and-swap Hub commit."""
         repo_id = validate_repo_id(repo_id)
         manifest = verify_release_bundle(bundle_dir)
+        if expected_build_id is not None and manifest.build_id != expected_build_id:
+            raise AdapterError("Release changed after quality approval.")
         prefix = f"builds/{manifest.build_id}/"
         logger.info("hf_upload_start", repo_id=repo_id, bundle_dir=str(bundle_dir))
         try:

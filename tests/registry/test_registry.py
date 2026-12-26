@@ -337,7 +337,7 @@ def test_schema_v1_migrates_to_current_version(tmp_path: Path) -> None:
         parent_table = connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='parent_artifacts'"
         ).fetchone()
-    assert version == 4
+    assert version == 5
     assert index is not None
     assert {"llama_cpp_commit", "python_version", "cuda_arch"} <= columns
     assert parent_table is not None

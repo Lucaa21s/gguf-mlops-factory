@@ -1,4 +1,5 @@
 import json
+import platform
 import shutil
 import subprocess
 from pathlib import Path
@@ -32,6 +33,26 @@ class SystemTelemetryAdapter:
         )
 
     def get_memory_info(self) -> HostMetrics:
+        if platform.system() == "Linux":
+            try:
+                values: dict[str, int] = {}
+                for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+                    key, _, raw = line.partition(":")
+                    if key in {"MemTotal", "MemAvailable"}:
+                        count, unit = raw.split()
+                        if unit != "kB":
+                            raise ValueError("Unexpected Linux memory unit.")
+                        values[key] = int(count)
+                total, available = values["MemTotal"], values["MemAvailable"]
+                if not 0 <= available <= total or total <= 0:
+                    raise ValueError("Invalid Linux memory totals.")
+                return HostMetrics(
+                    total_memory_gb=round(total / 1024**2, 2),
+                    free_memory_gb=round(available / 1024**2, 2),
+                    os_build=platform.release(),
+                )
+            except (OSError, KeyError, ValueError) as exc:
+                raise AdapterError("Failed to query Linux host RAM via /proc/meminfo.") from exc
         shell_bin = shutil.which("pwsh") or shutil.which("powershell")
         if shell_bin is None:
             raise AdapterError("Neither 'pwsh' nor 'powershell' was found in PATH.")

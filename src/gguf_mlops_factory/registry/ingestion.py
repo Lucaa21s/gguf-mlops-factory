@@ -59,6 +59,13 @@ def migrate_legacy_history(evals_dir: Path, store: RegistryStore) -> dict[str, i
                 if not isinstance(entry, dict):
                     imported["skipped"] += 1
                     continue
+                if isinstance(entry.get("protocol"), dict) and entry["protocol"].get(
+                    "schema_version"
+                ) == 2:
+                    # Modern evidence is registered at evaluation time; never relabel it
+                    # as legacy evidence based on the current contents of a mutable path.
+                    imported["skipped"] += 1
+                    continue
                 raw_model_path = str(entry.get("model_path", ""))
                 model_path = _normalize_legacy_path(raw_model_path)
                 if not model_path.is_file():
@@ -98,6 +105,11 @@ def migrate_legacy_history(evals_dir: Path, store: RegistryStore) -> dict[str, i
         if isinstance(benchmark_entries, list):
             for entry in benchmark_entries:
                 if not isinstance(entry, dict):
+                    imported["skipped"] += 1
+                    continue
+                if isinstance(entry.get("protocol"), dict) and entry["protocol"].get(
+                    "schema_version"
+                ) == 2:
                     imported["skipped"] += 1
                     continue
                 artifact_id = store.find_unique_artifact_id(
