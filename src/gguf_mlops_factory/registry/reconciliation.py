@@ -60,17 +60,17 @@ def reconcile_releases(
                 except ValueError as exc:
                     report("conflict", directory, manifest.build_id, str(exc))
 
-    for build_id, manifest in store.list_manifest_evidence():
-        if manifest is None:
+    for build_id, registered_manifest in store.list_manifest_evidence():
+        if registered_manifest is None:
             # Earlier schemas may not contain a slug or a complete manifest.
             if build_id not in recovered and not any(p.name == build_id for p in inspected):
                 report(
                     "unknown_location", None, build_id, "Complete manifest evidence unavailable."
                 )
             continue
-        if manifest.schema_version != "2.0":
+        if registered_manifest.schema_version != "2.0":
             continue
-        expected = outputs_dir / f"{manifest.model_slug}-release" / build_id
+        expected = outputs_dir / f"{registered_manifest.model_slug}-release" / build_id
         if expected not in inspected:
             report("missing", expected, build_id, "Registered v2 bundle not found in outputs.")
     return results
