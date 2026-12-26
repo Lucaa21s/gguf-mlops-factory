@@ -6,12 +6,17 @@ from pathlib import Path, PureWindowsPath
 
 from gguf_mlops_factory.core.contracts import ArtifactManifest
 from gguf_mlops_factory.core.fs import compute_file_sha256
+from gguf_mlops_factory.core.release import verify_release_bundle
 from gguf_mlops_factory.registry.store import RegistryStore
 
 
 def ingest_manifest(manifest_path: Path, store: RegistryStore) -> ArtifactManifest:
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest = ArtifactManifest.model_validate(raw)
+    if manifest.schema_version == "2.0":
+        if manifest_path.name != "MANIFEST.json":
+            raise ValueError("Versioned manifest must be named MANIFEST.json.")
+        manifest = verify_release_bundle(manifest_path.parent)
     store.register_manifest(manifest)
     return manifest
 
@@ -60,7 +65,7 @@ def migrate_legacy_history(evals_dir: Path, store: RegistryStore) -> dict[str, i
                     imported["skipped"] += 1
                     continue
                 artifact_sha256 = compute_file_sha256(model_path, chunk_size=65536)
-                artifact_id = store.find_artifact_id_by_sha256(artifact_sha256)
+                artifact_id = store.resolve_artifact_id(model_path, artifact_sha256)
                 if artifact_id is None:
                     imported["skipped"] += 1
                     continue

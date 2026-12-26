@@ -207,7 +207,7 @@ def evaluate_quant_quality(
     atomic_write_json(history_path, history)
 
     registry = RegistryStore(settings.data_dir / "registry.sqlite3")
-    artifact_id = registry.find_artifact_id_by_sha256(_full_sha256(quant_gguf))
+    artifact_id = registry.resolve_artifact_id(quant_gguf, _full_sha256(quant_gguf))
     if artifact_id is not None:
         eval_id = hashlib.sha256(f"{artifact_id}:{fingerprint}".encode()).hexdigest()
         registry.add_evaluation(

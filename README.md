@@ -93,7 +93,7 @@ Gera e faz cache dos logits do modelo base (`BF16`/`F16`) em `data/interim/<nome
 ```powershell
 uv run gguf-mlops-factory eval-quality `
   --base-model data/interim/Qwen2.5-3B-Instruct/Qwen2.5-3B-Instruct-bf16.gguf `
-  --model outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q8_0.gguf `
+  --model outputs/Qwen2.5-3B-Instruct-release/<build_id>/Qwen2.5-3B-Instruct-Q8_0.gguf `
   --eval-file data/calibration/Qwen2.5-3B-Instruct_calibration.txt `
   --name Qwen2.5-3B-Instruct `
   --quant-type Q8_0 `
@@ -105,7 +105,7 @@ uv run gguf-mlops-factory eval-quality `
 Executa `llama-bench` com `-ngl -1 -fa on -ctk q8_0 -ctv q8_0` nas profundidades `-d 0`, `-d 4096` e `-d 16384` e registra `pp` e `tg` (tok/s) em `evals/benchmarks.json`:
 ```powershell
 uv run gguf-mlops-factory bench `
-  --model outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q8_0.gguf `
+  --model outputs/Qwen2.5-3B-Instruct-release/<build_id>/Qwen2.5-3B-Instruct-Q8_0.gguf `
   --name Qwen2.5-3B-Instruct `
   --quant-type Q8_0
 ```
@@ -116,9 +116,26 @@ O comando `run` aceita `--revision` (branch, tag ou SHA completo do Hugging Face
 Referências mutáveis são resolvidas para o SHA antes da aquisição, e o manifesto registra
 esse SHA. Os snapshots ficam em `data/upstream/v2/<repo-hash>/<revision>/` e os artefatos
 intermediários do pipeline em `data/runs/<slug>/<fingerprint>/`, sem reutilizar os diretórios
-legados de outras revisões. O bundle final permanece em `outputs/<slug>-release/`.
-Por enquanto, use slugs diferentes para publicar builds distintos, pois a publicação
-versionada por build ainda não está implementada.
+legados de outras revisões. O bundle final fica em
+`outputs/<slug>-release/<build_id>/`, onde `build_id` é o SHA-256 completo (com
+prefixo `build-`) da proveniência e do inventário registrados no manifesto v2.
+Substitua `<build_id>` nos exemplos pelo diretório retornado pelo comando `run`.
+Releases legados não são migrados nem sobrescritos.
+
+O Publisher copia os artefatos (sem hardlinks), verifica o manifesto e todos os
+hashes em `data/release-staging/` e promove o diretório completo por rename
+atômico. Esses diretórios devem estar no mesmo volume. Uma nova tentativa verifica
+e reutiliza o release íntegro, inclusive após falha de registro ou publicação;
+um release divergente é rejeitado sem reparo automático. O custo dessa proteção
+é espaço adicional no disco para as cópias. Backups e permissões do sistema de
+arquivos continuam necessários: hashes não substituem assinatura ou armazenamento WORM.
+
+No Hugging Face, novos releases ocupam `builds/<build_id>/` e são publicados
+em um único commit condicionado ao SHA anterior. Um caminho já existente é
+verificado, não sobrescrito; o log retorna uma URL vinculada ao commit exato.
+Os exemplos de consumo devem apontar para o build desejado, não para uma
+suposta versão mais recente. A importação de manifestos v2 exige o bundle
+completo; manifestos v1 permanecem importáveis como metadados legados.
 
 #### Integridade do snapshot upstream
 
@@ -188,7 +205,7 @@ uv run gguf-mlops-factory serve
 ```
 
 Opções úteis:
-- **Modelo específico:** `uv run gguf-mlops-factory serve -m outputs/Qwen2.5-3B-Instruct-release/Qwen2.5-3B-Instruct-Q8_0.gguf`
+- **Modelo específico:** `uv run gguf-mlops-factory serve -m outputs/Qwen2.5-3B-Instruct-release/<build_id>/Qwen2.5-3B-Instruct-Q8_0.gguf`
 - **Modelos com camadas MTP nativas:** `uv run gguf-mlops-factory serve --spec-type draft-mtp,ngram-mod`
 - **Modelo draft externo:** `uv run gguf-mlops-factory serve -m modelo.gguf -md draft.gguf --draft-max 8 --draft-min 2`
 - **Limitar contexto manualmente:** `uv run gguf-mlops-factory serve -c 16384`

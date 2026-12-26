@@ -1,9 +1,13 @@
 import hashlib
 import json
+import ntpath
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from gguf_mlops_factory.core.fs import validate_slug
 
 ArtifactRole = Literal["weights", "mmproj", "imatrix"]
 ValidationStatus = Literal["unvalidated", "pass", "warn", "fail"]
@@ -162,6 +166,7 @@ class ArtifactManifest(BaseModel):
     manifest_id: str
     created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     model_id: str
+    model_slug: str | None = None
     model_revision: str = "unknown"
     build_id: str
     run_fingerprint: str = "unknown"
@@ -186,7 +191,79 @@ class ArtifactManifest(BaseModel):
             or self.model_revision != snapshot.revision
         ):
             raise ValueError("Upstream snapshot evidence does not match the artifact manifest.")
+        if self.schema_version not in {"1.0", "2.0"}:
+            raise ValueError("Unsupported artifact manifest schema version.")
+        if self.schema_version == "2.0":
+            if self.model_slug is None or validate_slug(self.model_slug) != self.model_slug:
+                raise ValueError("Versioned manifest requires a valid model slug.")
+            if not self.files or (
+                len({f.filename.casefold() for f in self.files}) != len(self.files)
+            ):
+                raise ValueError("Release inventory is empty or contains duplicate filenames.")
+            if len({f.artifact_id for f in self.files}) != len(self.files):
+                raise ValueError("Release inventory contains duplicate artifact IDs.")
+            if len({(p.role, p.filename) for p in self.parent_artifacts}) != len(
+                self.parent_artifacts
+            ):
+                raise ValueError("Release inventory contains duplicate parent artifacts.")
+            toolchain = self.toolchain_versions
+            if toolchain.llama_cpp_build is not None and (
+                toolchain.llama_cpp_build_id != toolchain.llama_cpp_build.build_id
+                or toolchain.llama_cpp_commit != toolchain.llama_cpp_build.llama_cpp_commit
+            ):
+                raise ValueError("Release toolchain identity does not match its evidence.")
+            for item in self.files:
+                validate_release_filename(item.filename)
+                if (
+                    not re.fullmatch(r"[0-9a-f]{64}", item.sha256)
+                    or item.size_bytes <= 0
+                    or item.delivery_mode != "copy"
+                ):
+                    raise ValueError("Invalid versioned release artifact record.")
+            digest = self.release_digest()
+            if (
+                self.build_id != f"build-{digest}"
+                or self.manifest_id != f"manifest-{digest}"
+                or self.build_parameters_hash != digest
+            ):
+                raise ValueError("Release identity does not match manifest content.")
         return self
+
+    def release_digest(self) -> str:
+        """Hash all immutable provenance and inventory fields, excluding creation time."""
+        payload = self.model_dump(
+            mode="json",
+            exclude={"build_id", "manifest_id", "build_parameters_hash", "created_at"},
+        )
+        payload["schema_version"] = "2.0"
+        payload["files"] = sorted(payload["files"], key=lambda item: item["filename"])
+        payload["parent_artifacts"] = sorted(
+            payload["parent_artifacts"], key=lambda item: (item["role"], item["filename"])
+        )
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def as_versioned(self) -> Self:
+        """Create a validated, content-addressed release manifest."""
+        digest = self.release_digest()
+        return type(self).model_validate(
+            self.model_dump() | {
+                "schema_version": "2.0",
+                "build_id": f"build-{digest}",
+                "manifest_id": f"manifest-{digest}",
+                "build_parameters_hash": digest,
+            }
+        )
+
+
+def validate_release_filename(name: str) -> None:
+    """Require a portable, flat GGUF filename."""
+    if (
+        not name.lower().endswith(".gguf")
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}", name)
+        or ntpath.isreserved(name)
+    ):
+        raise ValueError(f"Invalid release artifact filename: {name!r}")
 
 
 class ModelCapability(BaseModel):

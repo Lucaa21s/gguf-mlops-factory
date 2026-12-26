@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -41,7 +42,21 @@ class RegistryStore:
 
     def initialize(self) -> None:
         with self._connect() as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
+            # SQLite can reject a concurrent journal-mode transition immediately,
+            # even with busy_timeout configured. Retry only busy/locked errors.
+            deadline = time.monotonic() + 30.0
+            while True:
+                try:
+                    connection.execute("PRAGMA journal_mode = WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if (
+                        exc.sqlite_errorcode not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                        or time.monotonic() >= deadline
+                    ):
+                        raise
+                    time.sleep(0.05)
+            connection.execute("BEGIN IMMEDIATE")
             version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             if version > _SCHEMA_VERSION:
                 raise RuntimeError(
@@ -49,8 +64,7 @@ class RegistryStore:
                     f"version {_SCHEMA_VERSION}."
                 )
             if version == 0:
-                connection.executescript(
-                    """
+                schema = """
                     CREATE TABLE models (
                         model_id TEXT PRIMARY KEY,
                         architecture TEXT NOT NULL,
@@ -131,7 +145,9 @@ class RegistryStore:
                         ON benchmarks(artifact_id, depth, pp_tok_s, tg_tok_s, created_at);
                     PRAGMA user_version = 1;
                     """
-                )
+                for statement in schema.split(";"):
+                    if statement.strip():
+                        connection.execute(statement)
             if version < 2:
                 connection.execute(
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_benchmarks_dedupe "
@@ -162,29 +178,61 @@ class RegistryStore:
                 connection.execute("PRAGMA user_version = 3")
 
     def register_manifest(self, manifest: ArtifactManifest) -> None:
+        manifest = ArtifactManifest.model_validate(manifest.model_dump())
+        fields = (
+            "build_id", "model_id", "manifest_id", "model_revision", "run_fingerprint",
+            "build_parameters_hash", "validation_status", "created_at",
+            "llama_cpp_commit", "python_version", "cuda_arch",
+        )
+        values = (
+            manifest.build_id, manifest.model_id, manifest.manifest_id,
+            manifest.model_revision, manifest.run_fingerprint, manifest.build_parameters_hash,
+            manifest.validation_status, manifest.created_at,
+            manifest.toolchain_versions.llama_cpp_commit,
+            manifest.toolchain_versions.python_version, manifest.toolchain_versions.cuda_arch,
+        )
+        parents = {(p.role, p.filename, p.sha256) for p in manifest.parent_artifacts}
+        artifacts = {
+            (
+                f"{manifest.build_id}:{f.artifact_id}", f.filename, f.role, f.quant_type,
+                f.sha256, f.size_bytes, f.delivery_mode,
+            )
+            for f in manifest.files
+        }
+        if (
+            len({(p.role, p.filename) for p in manifest.parent_artifacts}) != len(parents)
+            or len({f.artifact_id for f in manifest.files}) != len(manifest.files)
+            or len({f.filename.casefold() for f in manifest.files}) != len(manifest.files)
+            or len(parents) != len(manifest.parent_artifacts)
+        ):
+            raise ValueError("Manifest contains duplicate parent or artifact records.")
         with self._connect() as connection:
-            existing_build = connection.execute(
-                "SELECT manifest_id FROM builds WHERE build_id=?",
-                (manifest.build_id,),
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT * FROM builds WHERE build_id=?", (manifest.build_id,)
             ).fetchone()
-            if existing_build is not None and existing_build["manifest_id"] != manifest.manifest_id:
-                raise ValueError(
-                    f"Build '{manifest.build_id}' is already bound to another immutable manifest."
-                )
-            for item in manifest.files:
-                registry_artifact_id = f"{manifest.build_id}:{item.artifact_id}"
-                existing_artifact = connection.execute(
-                    "SELECT sha256, build_id FROM artifacts WHERE artifact_id=?",
-                    (registry_artifact_id,),
-                ).fetchone()
-                if existing_artifact is not None and (
-                    existing_artifact["sha256"] != item.sha256
-                    or existing_artifact["build_id"] != manifest.build_id
+            if existing is not None:
+                existing_parents = {
+                    tuple(row) for row in connection.execute(
+                        "SELECT role, filename, sha256 FROM parent_artifacts WHERE build_id=?",
+                        (manifest.build_id,),
+                    )
+                }
+                existing_artifacts = {
+                    tuple(row) for row in connection.execute(
+                        "SELECT artifact_id, filename, role, quant_type, sha256, size_bytes, "
+                        "delivery_mode FROM artifacts WHERE build_id=?", (manifest.build_id,),
+                    )
+                }
+                if (
+                    tuple(existing[field] for field in fields) != values
+                    or existing_parents != parents
+                    or existing_artifacts != artifacts
                 ):
                     raise ValueError(
-                        f"Artifact ID '{item.artifact_id}' is already bound to different content "
-                        "within this build."
+                        f"Build '{manifest.build_id}' is already bound to different content."
                     )
+                return
             connection.execute(
                 """
                 INSERT INTO models(model_id, architecture)
@@ -200,7 +248,6 @@ class RegistryStore:
                     build_parameters_hash, validation_status, created_at,
                     llama_cpp_commit, python_version, cuda_arch
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(build_id) DO NOTHING
                 """,
                 (
                     manifest.build_id,
@@ -221,7 +268,6 @@ class RegistryStore:
                     """
                     INSERT INTO parent_artifacts(build_id, role, filename, sha256)
                     VALUES (?, ?, ?, ?)
-                    ON CONFLICT(build_id, role, filename) DO NOTHING
                     """,
                     (manifest.build_id, parent.role, parent.filename, parent.sha256),
                 )
@@ -232,7 +278,6 @@ class RegistryStore:
                         artifact_id, build_id, filename, role, quant_type,
                         sha256, size_bytes, delivery_mode
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(artifact_id) DO NOTHING
                     """,
                     (
                         f"{manifest.build_id}:{item.artifact_id}",
@@ -313,11 +358,31 @@ class RegistryStore:
         return str(rows[0]["artifact_id"]) if len(rows) == 1 else None
 
     def find_artifact_id_by_sha256(self, sha256: str) -> str | None:
-        """Resolve an artifact by its full content digest."""
+        """Resolve a digest only when it identifies exactly one registered artifact."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT artifact_id FROM artifacts WHERE sha256=? LIMIT 2", (sha256,)
+            ).fetchall()
+        return str(rows[0]["artifact_id"]) if len(rows) == 1 else None
+
+    def resolve_artifact_id(self, path: Path, sha256: str) -> str | None:
+        """Prefer the adjacent manifest; never guess between identical bytes across builds."""
+        manifest_path = path.parent / "MANIFEST.json"
+        if not manifest_path.exists():
+            return self.find_artifact_id_by_sha256(sha256)
+        try:
+            manifest = ArtifactManifest.model_validate_json(manifest_path.read_bytes())
+        except (OSError, ValueError):
+            return None
+        matches = [f for f in manifest.files if f.filename == path.name and f.sha256 == sha256]
+        if len(matches) != 1:
+            return None
+        artifact_id = f"{manifest.build_id}:{matches[0].artifact_id}"
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT artifact_id FROM artifacts WHERE sha256=? ORDER BY artifact_id LIMIT 1",
-                (sha256,),
+                "SELECT a.artifact_id FROM artifacts a JOIN builds b ON b.build_id=a.build_id "
+                "WHERE a.artifact_id=? AND a.sha256=? AND a.filename=? AND b.manifest_id=?",
+                (artifact_id, sha256, path.name, manifest.manifest_id),
             ).fetchone()
         return str(row["artifact_id"]) if row is not None else None
 
@@ -567,7 +632,7 @@ class RegistryStore:
 
                 artifact_rows = connection.execute(
                     """
-                    SELECT a.artifact_id, a.filename, a.role, a.quant_type, a.sha256,
+                    SELECT a.artifact_id, a.build_id, a.filename, a.role, a.quant_type, a.sha256,
                            a.size_bytes, e.eval_id, e.ppl, e.mean_kld,
                            e.same_top_p_pct, e.status AS eval_status,
                            e.protocol_json, e.created_at AS eval_created_at
