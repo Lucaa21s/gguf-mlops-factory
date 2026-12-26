@@ -312,6 +312,14 @@ def test_schema_v1_migrates_to_current_version(tmp_path: Path) -> None:
                 llama_cpp_commit TEXT,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE artifacts (artifact_id TEXT PRIMARY KEY);
+            CREATE TABLE evaluations (eval_id TEXT PRIMARY KEY);
+            CREATE TABLE capabilities (model_id TEXT PRIMARY KEY);
+            CREATE TABLE resource_profiles (
+                profile_id INTEGER PRIMARY KEY,
+                model_id TEXT NOT NULL,
+                quant_type TEXT NOT NULL
+            );
             PRAGMA user_version = 1;
             """
         )
@@ -328,7 +336,7 @@ def test_schema_v1_migrates_to_current_version(tmp_path: Path) -> None:
         parent_table = connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='parent_artifacts'"
         ).fetchone()
-    assert version == 3
+    assert version == 4
     assert index is not None
     assert {"llama_cpp_commit", "python_version", "cuda_arch"} <= columns
     assert parent_table is not None

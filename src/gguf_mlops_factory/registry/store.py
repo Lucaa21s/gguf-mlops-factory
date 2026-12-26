@@ -13,8 +13,19 @@ from gguf_mlops_factory.core.contracts import (
     ModelCapability,
     RegistryQuery,
 )
+from gguf_mlops_factory.registry.matching import match_model
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
+
+
+def _canonical_manifest_json(manifest: ArtifactManifest) -> str:
+    # Inventory and parent ordering are not semantically meaningful.
+    evidence = manifest.model_dump(mode="json")
+    evidence["files"] = sorted(evidence["files"], key=lambda item: item["filename"])
+    evidence["parent_artifacts"] = sorted(
+        evidence["parent_artifacts"], key=lambda item: (item["role"], item["filename"])
+    )
+    return json.dumps(evidence, sort_keys=True, separators=(",", ":"))
 
 
 class RegistryStore:
@@ -176,9 +187,27 @@ class RegistryStore:
                     """
                 )
                 connection.execute("PRAGMA user_version = 3")
+            if version < 4:
+                # No historical evidence is invented: these columns remain NULL
+                # until the original manifest or an explicitly scoped profile is provided.
+                connection.execute("ALTER TABLE builds ADD COLUMN manifest_json TEXT")
+                connection.execute(
+                    "ALTER TABLE resource_profiles ADD COLUMN artifact_id TEXT "
+                    "REFERENCES artifacts(artifact_id)"
+                )
+                connection.execute(
+                    "ALTER TABLE capabilities ADD COLUMN eval_id TEXT "
+                    "REFERENCES evaluations(eval_id)"
+                )
+                connection.execute(
+                    "CREATE INDEX idx_resource_artifact "
+                    "ON resource_profiles(model_id, quant_type, artifact_id)"
+                )
+                connection.execute("PRAGMA user_version = 4")
 
     def register_manifest(self, manifest: ArtifactManifest) -> None:
         manifest = ArtifactManifest.model_validate(manifest.model_dump())
+        manifest_json = _canonical_manifest_json(manifest)
         fields = (
             "build_id", "model_id", "manifest_id", "model_revision", "run_fingerprint",
             "build_parameters_hash", "validation_status", "created_at",
@@ -228,9 +257,18 @@ class RegistryStore:
                     tuple(existing[field] for field in fields) != values
                     or existing_parents != parents
                     or existing_artifacts != artifacts
+                    or (
+                        existing["manifest_json"] is not None
+                        and existing["manifest_json"] != manifest_json
+                    )
                 ):
                     raise ValueError(
                         f"Build '{manifest.build_id}' is already bound to different content."
+                    )
+                if existing["manifest_json"] is None:
+                    connection.execute(
+                        "UPDATE builds SET manifest_json=? WHERE build_id=?",
+                        (manifest_json, manifest.build_id),
                     )
                 return
             connection.execute(
@@ -246,8 +284,8 @@ class RegistryStore:
                 INSERT INTO builds(
                     build_id, model_id, manifest_id, model_revision, run_fingerprint,
                     build_parameters_hash, validation_status, created_at,
-                    llama_cpp_commit, python_version, cuda_arch
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    llama_cpp_commit, python_version, cuda_arch, manifest_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     manifest.build_id,
@@ -261,6 +299,7 @@ class RegistryStore:
                     manifest.toolchain_versions.llama_cpp_commit,
                     manifest.toolchain_versions.python_version,
                     manifest.toolchain_versions.cuda_arch,
+                    manifest_json,
                 ),
             )
             for parent in manifest.parent_artifacts:
@@ -291,8 +330,32 @@ class RegistryStore:
                     ),
                 )
 
-    def upsert_capability(self, capability: ModelCapability) -> None:
+    def get_manifest(self, build_id: str) -> ArtifactManifest | None:
+        """Return complete recorded evidence, never fabricate missing legacy provenance."""
         with self._connect() as connection:
+            row = connection.execute(
+                "SELECT manifest_json FROM builds WHERE build_id=?", (build_id,)
+            ).fetchone()
+        if row is None or row["manifest_json"] is None:
+            return None
+        manifest = ArtifactManifest.model_validate_json(row["manifest_json"])
+        if manifest.build_id != build_id:
+            raise ValueError("Stored manifest does not match its build identifier.")
+        return manifest
+
+    def upsert_capability(self, capability: ModelCapability) -> None:
+        capability = ModelCapability.model_validate(capability.model_dump())
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if capability.eval_id is not None:
+                owner = connection.execute(
+                    "SELECT b.model_id FROM evaluations e "
+                    "JOIN artifacts a ON a.artifact_id=e.artifact_id "
+                    "JOIN builds b ON b.build_id=a.build_id WHERE e.eval_id=?",
+                    (capability.eval_id,),
+                ).fetchone()
+                if owner is None or owner["model_id"] != capability.model_id:
+                    raise ValueError("Capability evaluation does not belong to the model.")
             connection.execute(
                 "INSERT INTO models(model_id, architecture) VALUES (?, ?) "
                 "ON CONFLICT(model_id) DO UPDATE SET architecture=excluded.architecture",
@@ -303,8 +366,8 @@ class RegistryStore:
                 INSERT INTO capabilities(
                     model_id, architecture, modalities_json, max_context,
                     tool_calling, structured_output, embeddings,
-                    available_quants_json, validation_status, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    available_quants_json, validation_status, eval_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(model_id) DO UPDATE SET
                     architecture=excluded.architecture,
                     modalities_json=excluded.modalities_json,
@@ -314,6 +377,7 @@ class RegistryStore:
                     embeddings=excluded.embeddings,
                     available_quants_json=excluded.available_quants_json,
                     validation_status=excluded.validation_status,
+                    eval_id=excluded.eval_id,
                     updated_at=CURRENT_TIMESTAMP
                 """,
                 (
@@ -326,10 +390,12 @@ class RegistryStore:
                     int(capability.embeddings),
                     json.dumps(capability.available_quants),
                     capability.validation_status,
+                    capability.eval_id,
                 ),
             )
             connection.execute(
-                "DELETE FROM resource_profiles WHERE model_id=? AND source='capability-estimate'",
+                "DELETE FROM resource_profiles WHERE model_id=? AND source='capability-estimate' "
+                "AND artifact_id IS NULL AND measured=0",
                 (capability.model_id,),
             )
             for quant_type, vram_mb in capability.estimated_vram_mb.items():
@@ -380,11 +446,17 @@ class RegistryStore:
         artifact_id = f"{manifest.build_id}:{matches[0].artifact_id}"
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT a.artifact_id FROM artifacts a JOIN builds b ON b.build_id=a.build_id "
+                "SELECT a.artifact_id, b.manifest_json FROM artifacts a "
+                "JOIN builds b ON b.build_id=a.build_id "
                 "WHERE a.artifact_id=? AND a.sha256=? AND a.filename=? AND b.manifest_id=?",
                 (artifact_id, sha256, path.name, manifest.manifest_id),
             ).fetchone()
-        return str(row["artifact_id"]) if row is not None else None
+        if row is None or (
+            row["manifest_json"] is not None
+            and row["manifest_json"] != _canonical_manifest_json(manifest)
+        ):
+            return None
+        return str(row["artifact_id"])
 
     def add_resource_profile(
         self,
@@ -395,12 +467,34 @@ class RegistryStore:
         gpu_name: str | None = None,
         measured: bool = False,
         source: str = "manual",
+        *,
+        artifact_id: str | None = None,
     ) -> None:
         if estimated_vram_mb <= 0:
             raise ValueError("estimated_vram_mb must be greater than zero.")
         if context_size is not None and context_size <= 0:
             raise ValueError("context_size must be greater than zero when provided.")
+        if artifact_id is not None and measured and (
+            context_size is None or not gpu_name or not gpu_name.strip()
+        ):
+            raise ValueError("Artifact measurements require a GPU name and context size.")
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if artifact_id is not None:
+                artifact = connection.execute(
+                    "SELECT b.model_id, a.quant_type, a.role FROM artifacts a "
+                    "JOIN builds b ON b.build_id=a.build_id WHERE a.artifact_id=?",
+                    (artifact_id,),
+                ).fetchone()
+                if (
+                    artifact is None
+                    or artifact["model_id"] != model_id
+                    or artifact["quant_type"] != quant_type
+                    or artifact["role"] != "weights"
+                ):
+                    raise ValueError(
+                        "Resource profile does not match a registered weight artifact."
+                    )
             model_exists = connection.execute(
                 "SELECT 1 FROM models WHERE model_id=?",
                 (model_id,),
@@ -413,8 +507,8 @@ class RegistryStore:
                 """
                 INSERT INTO resource_profiles(
                     model_id, quant_type, estimated_vram_mb, context_size,
-                    gpu_name, measured, source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    gpu_name, measured, source, artifact_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     model_id,
@@ -424,6 +518,7 @@ class RegistryStore:
                     gpu_name,
                     int(measured),
                     source,
+                    artifact_id,
                 ),
             )
 
@@ -494,14 +589,13 @@ class RegistryStore:
             )
 
     def query_capabilities(self, query: RegistryQuery) -> list[dict[str, Any]]:
+        """Read a consistent snapshot and apply all evidence filters to the same candidate."""
+        query = RegistryQuery.model_validate(query.model_dump())
         clauses = ["1=1"]
         params: list[Any] = []
-        if query.required_modalities:
-            for modality in query.required_modalities:
-                clauses.append(
-                    "EXISTS (SELECT 1 FROM json_each(c.modalities_json) WHERE value = ?)"
-                )
-                params.append(modality)
+        for modality in query.required_modalities:
+            clauses.append("EXISTS (SELECT 1 FROM json_each(c.modalities_json) WHERE value=?)")
+            params.append(modality)
         if query.min_context is not None:
             clauses.append("c.max_context >= ?")
             params.append(query.min_context)
@@ -514,199 +608,35 @@ class RegistryStore:
         if query.validation_status is not None:
             clauses.append("c.validation_status = ?")
             params.append(query.validation_status)
-        needs_eval = any(
-            (
-                query.max_mean_kld is not None,
-                query.min_same_top_p_pct is not None,
-                query.eval_file_sha256 is not None,
-                query.baseline_sha256 is not None,
-                query.eval_context_size is not None,
-                query.evaluation_status is not None,
-            )
-        )
-        if needs_eval:
-            artifact_filters = ["b.model_id=c.model_id"]
-            artifact_params: list[Any] = []
-            artifact_from = (
-                "artifacts a "
-                "JOIN builds b ON b.build_id=a.build_id "
-                "JOIN evaluations e ON e.artifact_id=a.artifact_id"
-            )
-            if query.quant_types:
-                placeholders = ",".join("?" for _ in query.quant_types)
-                artifact_filters.append(f"a.quant_type IN ({placeholders})")
-                artifact_params.extend(query.quant_types)
-            if query.max_vram_mb is not None:
-                resource_clauses = [
-                    "r.model_id=c.model_id",
-                    "r.quant_type=a.quant_type",
-                    "r.estimated_vram_mb <= ?",
-                    "(r.context_size IS NULL OR r.context_size >= COALESCE(?, 1))",
-                ]
-                artifact_params.extend((query.max_vram_mb, query.min_context))
-                if query.measured_vram_only:
-                    resource_clauses.append("r.measured = 1")
-                artifact_filters.append(
-                    "EXISTS (SELECT 1 FROM resource_profiles r WHERE "
-                    + " AND ".join(resource_clauses)
-                    + ")"
-                )
-            if query.max_mean_kld is not None:
-                artifact_filters.append("e.mean_kld <= ?")
-                artifact_params.append(query.max_mean_kld)
-            if query.min_same_top_p_pct is not None:
-                artifact_filters.append("e.same_top_p_pct >= ?")
-                artifact_params.append(query.min_same_top_p_pct)
-            if query.eval_file_sha256 is not None:
-                artifact_filters.append("json_extract(e.protocol_json, '$.eval_file_sha256') = ?")
-                artifact_params.append(query.eval_file_sha256)
-            if query.baseline_sha256 is not None:
-                artifact_filters.append("json_extract(e.protocol_json, '$.base_gguf_sha256') = ?")
-                artifact_params.append(query.baseline_sha256)
-            if query.eval_context_size is not None:
-                artifact_filters.append("json_extract(e.protocol_json, '$.context_size') = ?")
-                artifact_params.append(query.eval_context_size)
-            if query.evaluation_status is not None:
-                artifact_filters.append("e.status = ?")
-                artifact_params.append(query.evaluation_status)
-            clauses.append(
-                f"EXISTS (SELECT 1 FROM {artifact_from} WHERE "
-                + " AND ".join(artifact_filters)
-                + ")"
-            )
-            params.extend(artifact_params)
-        elif query.max_vram_mb is not None:
-            resource_filter = (
-                "EXISTS (SELECT 1 FROM resource_profiles r WHERE r.model_id=c.model_id "
-                "AND r.estimated_vram_mb <= ? "
-                "AND (r.context_size IS NULL OR r.context_size >= COALESCE(?, 1))"
-            )
-            params.extend((query.max_vram_mb, query.min_context))
-            if query.quant_types:
-                placeholders = ",".join("?" for _ in query.quant_types)
-                resource_filter += f" AND r.quant_type IN ({placeholders})"
-                params.extend(query.quant_types)
-            if query.measured_vram_only:
-                resource_filter += " AND r.measured = 1"
-            clauses.append(resource_filter + ")")
-        if not needs_eval and query.quant_types:
-            placeholders = ",".join("?" for _ in query.quant_types)
-            clauses.append(
-                "EXISTS (SELECT 1 FROM json_each(c.available_quants_json) "
-                f"WHERE value IN ({placeholders}))"
-            )
-            params.extend(query.quant_types)
-
-        profile_filter = "r.model_id=c.model_id"
-        profile_params: list[Any] = []
-        if query.quant_types:
-            placeholders = ",".join("?" for _ in query.quant_types)
-            profile_filter += f" AND r.quant_type IN ({placeholders})"
-            profile_params.extend(query.quant_types)
-        if query.min_context is not None:
-            profile_filter += " AND (r.context_size IS NULL OR r.context_size >= ?)"
-            profile_params.append(query.min_context)
-        sql = (
-            "SELECT c.*, "
-            f"(SELECT MIN(r.estimated_vram_mb) FROM resource_profiles r WHERE {profile_filter} "
-            "AND r.measured=0) AS min_estimated_vram_mb, "
-            f"(SELECT MIN(r.estimated_vram_mb) FROM resource_profiles r WHERE {profile_filter} "
-            "AND r.measured=1) AS min_measured_vram_mb "
-            "FROM capabilities c WHERE "
-            + " AND ".join(clauses)
-            + " ORDER BY c.model_id"
-        )
+        sql = "SELECT c.* FROM capabilities c WHERE " + " AND ".join(clauses)
         with self._connect() as connection:
-            rows = connection.execute(
-                sql,
-                profile_params + profile_params + params,
-            ).fetchall()
+            connection.execute("BEGIN")
+            rows = connection.execute(sql + " ORDER BY c.model_id", params).fetchall()
             results: list[dict[str, Any]] = []
             for row in rows:
-                item = dict(row)
-                item["modalities"] = json.loads(item.pop("modalities_json"))
-                item["available_quants"] = json.loads(item.pop("available_quants_json"))
-                item["tool_calling"] = bool(item["tool_calling"])
-                item["structured_output"] = bool(item["structured_output"])
-                item["embeddings"] = bool(item["embeddings"])
-
-                artifact_rows = connection.execute(
+                model_id = row["model_id"]
+                artifacts = connection.execute(
                     """
                     SELECT a.artifact_id, a.build_id, a.filename, a.role, a.quant_type, a.sha256,
-                           a.size_bytes, e.eval_id, e.ppl, e.mean_kld,
-                           e.same_top_p_pct, e.status AS eval_status,
+                           a.size_bytes, b.model_revision, b.validation_status AS build_status,
+                           b.manifest_json IS NOT NULL AS manifest_available,
+                           e.eval_id, e.ppl, e.mean_kld, e.same_top_p_pct, e.status AS eval_status,
                            e.protocol_json, e.created_at AS eval_created_at
                     FROM artifacts a
                     JOIN builds b ON b.build_id=a.build_id
                     LEFT JOIN evaluations e ON e.artifact_id=a.artifact_id
-                    WHERE b.model_id=?
-                    ORDER BY a.filename, e.created_at DESC
+                    WHERE b.model_id=? AND a.role='weights'
+                    ORDER BY a.filename, a.build_id, e.created_at DESC, e.eval_id
                     """,
-                    (item["model_id"],),
+                    (model_id,),
                 ).fetchall()
-                matching_artifacts: list[dict[str, Any]] = []
-                for artifact_row in artifact_rows:
-                    artifact = dict(artifact_row)
-                    if query.quant_types and artifact["quant_type"] not in query.quant_types:
-                        continue
-                    if query.max_vram_mb is not None:
-                        resource_clauses = [
-                            "model_id=?",
-                            "quant_type=?",
-                            "estimated_vram_mb<=?",
-                            "(context_size IS NULL OR context_size >= COALESCE(?, 1))",
-                        ]
-                        resource_params: list[Any] = [
-                            item["model_id"],
-                            artifact["quant_type"],
-                            query.max_vram_mb,
-                            query.min_context,
-                        ]
-                        if query.measured_vram_only:
-                            resource_clauses.append("measured=1")
-                        profile = connection.execute(
-                            "SELECT 1 FROM resource_profiles WHERE "
-                            + " AND ".join(resource_clauses)
-                            + " LIMIT 1",
-                            resource_params,
-                        ).fetchone()
-                        if profile is None:
-                            continue
-                    if query.max_mean_kld is not None and (
-                        artifact["mean_kld"] is None
-                        or artifact["mean_kld"] > query.max_mean_kld
-                    ):
-                        continue
-                    if query.min_same_top_p_pct is not None and (
-                        artifact["same_top_p_pct"] is None
-                        or artifact["same_top_p_pct"] < query.min_same_top_p_pct
-                    ):
-                        continue
-                    protocol_json = artifact.pop("protocol_json")
-                    protocol = json.loads(protocol_json) if protocol_json is not None else None
-                    if query.eval_file_sha256 is not None and (
-                        protocol is None
-                        or protocol.get("eval_file_sha256") != query.eval_file_sha256
-                    ):
-                        continue
-                    if query.baseline_sha256 is not None and (
-                        protocol is None
-                        or protocol.get("base_gguf_sha256") != query.baseline_sha256
-                    ):
-                        continue
-                    if query.eval_context_size is not None and (
-                        protocol is None
-                        or protocol.get("context_size") != query.eval_context_size
-                    ):
-                        continue
-                    if query.evaluation_status is not None and (
-                        artifact["eval_status"] != query.evaluation_status
-                    ):
-                        continue
-                    artifact["protocol"] = protocol
-                    matching_artifacts.append(artifact)
-                if needs_eval and not matching_artifacts:
-                    continue
-                item["matching_artifacts"] = matching_artifacts
-                results.append(item)
-        return results
+                profiles = connection.execute(
+                    "SELECT * FROM resource_profiles WHERE model_id=? ORDER BY profile_id",
+                    (model_id,),
+                ).fetchall()
+                result = match_model(
+                    dict(row), [dict(a) for a in artifacts], [dict(p) for p in profiles], query
+                )
+                if result is not None:
+                    results.append(result)
+            return results

@@ -103,6 +103,23 @@ def test_control_plane_auth_catalog_and_async_build_job(tmp_path: Path) -> None:
         assert code == 200
         assert result["count"] == 1
         assert result["models"][0]["model_id"] == "Qwen/Qwen3-VL-8B-Instruct"
+        assert result["models"][0]["match_scope"] == "model_declaration"
+        code, strict_result = _http_json(
+            f"{base}/catalog/query",
+            method="POST",
+            payload={"require_registered_artifact": True},
+            headers=auth,
+        )
+        assert code == 200
+        assert strict_result["count"] == 0
+        code, measured_result = _http_json(
+            f"{base}/catalog/query",
+            method="POST",
+            payload={"measured_vram_only": True},
+            headers=auth,
+        )
+        assert code == 200
+        assert measured_result["count"] == 0
 
         # Async build job returns 202 and completes in background
         code, created = _http_json(

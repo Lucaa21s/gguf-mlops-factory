@@ -9,7 +9,12 @@ from rich.table import Table
 from gguf_mlops_factory.adapters.llama_cpp import LlamaCppAdapter
 from gguf_mlops_factory.api import JobManager, create_control_plane_server
 from gguf_mlops_factory.core.config import settings
-from gguf_mlops_factory.core.contracts import EvalStatus, ModelCapability, RegistryQuery
+from gguf_mlops_factory.core.contracts import (
+    EvalStatus,
+    ModelCapability,
+    RegistryQuery,
+    ValidationStatus,
+)
 from gguf_mlops_factory.core.exceptions import AppError
 from gguf_mlops_factory.core.logging import setup_logging
 from gguf_mlops_factory.evolution.benchmark import run_empirical_benchmark
@@ -427,8 +432,22 @@ def cmd_registry_import_manifest(
         console.print(
             f"[bold green]Imported {imported.model_id} / {imported.build_id}[/bold green]"
         )
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (AppError, OSError, ValueError) as exc:
         console.print(f"[bold red]Manifest import failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+@registry_app.command("show-manifest")
+def cmd_registry_show_manifest(
+    build_id: Annotated[str, typer.Argument(help="Registered immutable build identifier.")],
+) -> None:
+    try:
+        manifest = _registry_store().get_manifest(build_id)
+        if manifest is None:
+            raise ValueError("Complete manifest unavailable; import the original manifest.")
+        console.print_json(manifest.model_dump_json())
+    except (OSError, ValueError) as exc:
+        console.print(f"[bold red]Manifest lookup failed:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc
 
 
@@ -450,6 +469,8 @@ def cmd_registry_add_capability(
         bool, typer.Option("--structured-output/--no-structured-output")
     ] = False,
     embeddings: Annotated[bool, typer.Option("--embeddings/--no-embeddings")] = False,
+    eval_id: Annotated[str | None, typer.Option("--eval-id")] = None,
+    validation_status: Annotated[str, typer.Option("--validation-status")] = "unvalidated",
 ) -> None:
     try:
         vram_map: dict[str, int] = {}
@@ -469,6 +490,8 @@ def cmd_registry_add_capability(
             tool_calling=tool_calling,
             structured_output=structured_output,
             embeddings=embeddings,
+            eval_id=eval_id,
+            validation_status=cast(ValidationStatus, validation_status),
         )
         _registry_store().upsert_capability(capability)
         console.print(f"[bold green]Capability registered:[/bold green] {model_id}")
@@ -489,6 +512,9 @@ def cmd_registry_add_resource_profile(
         typer.Option("--measured/--estimated", help="Mark the profile as empirically measured."),
     ] = False,
     source: Annotated[str, typer.Option("--source", help="Profile provenance label.")] = "manual",
+    artifact_id: Annotated[
+        str | None, typer.Option("--artifact-id", help="Exact registered weight artifact ID.")
+    ] = None,
 ) -> None:
     try:
         _registry_store().add_resource_profile(
@@ -499,6 +525,7 @@ def cmd_registry_add_resource_profile(
             gpu_name=gpu_name,
             measured=measured,
             source=source,
+            artifact_id=artifact_id,
         )
         console.print(f"[bold green]Resource profile registered:[/bold green] {model_id} / {quant}")
     except (ValueError, TypeError) as exc:
@@ -518,6 +545,15 @@ def cmd_registry_search(
         bool,
         typer.Option("--measured-vram-only", help="Only match measured resource profiles."),
     ] = False,
+    require_registered_artifact: Annotated[
+        bool, typer.Option("--require-registered-artifact")
+    ] = False,
+    build_id: Annotated[str | None, typer.Option("--build-id")] = None,
+    model_revision: Annotated[str | None, typer.Option("--model-revision")] = None,
+    build_validation_status: Annotated[
+        str | None, typer.Option("--build-validation-status")
+    ] = None,
+    gpu_name: Annotated[str | None, typer.Option("--gpu-name")] = None,
     quant: Annotated[
         list[str] | None,
         typer.Option("--quant", help="Required quantization; repeatable."),
@@ -537,25 +573,34 @@ def cmd_registry_search(
     ] = False,
     embeddings: Annotated[bool, typer.Option("--embeddings/--no-embeddings")] = False,
 ) -> None:
-    query = RegistryQuery(
-        required_modalities=cast(
-            tuple[Literal["text", "image", "audio", "video"], ...],
-            tuple(modality or ()),
-        ),
-        min_context=min_context,
-        max_vram_mb=max_vram_mb,
-        measured_vram_only=measured_vram_only,
-        quant_types=tuple(quant or ()),
-        max_mean_kld=max_mean_kld,
-        min_same_top_p_pct=min_top_p,
-        eval_file_sha256=eval_file_sha256,
-        baseline_sha256=baseline_sha256,
-        eval_context_size=eval_context_size,
-        evaluation_status=cast(EvalStatus | None, evaluation_status),
-        require_tool_calling=tool_calling,
-        require_structured_output=structured_output,
-        require_embeddings=embeddings,
-    )
+    try:
+        query = RegistryQuery(
+            required_modalities=cast(
+                tuple[Literal["text", "image", "audio", "video"], ...],
+                tuple(modality or ()),
+            ),
+            min_context=min_context,
+            max_vram_mb=max_vram_mb,
+            measured_vram_only=measured_vram_only,
+            require_registered_artifact=require_registered_artifact,
+            build_id=build_id,
+            model_revision=model_revision,
+            build_validation_status=cast(ValidationStatus | None, build_validation_status),
+            gpu_name=gpu_name,
+            quant_types=tuple(quant or ()),
+            max_mean_kld=max_mean_kld,
+            min_same_top_p_pct=min_top_p,
+            eval_file_sha256=eval_file_sha256,
+            baseline_sha256=baseline_sha256,
+            eval_context_size=eval_context_size,
+            evaluation_status=cast(EvalStatus | None, evaluation_status),
+            require_tool_calling=tool_calling,
+            require_structured_output=structured_output,
+            require_embeddings=embeddings,
+        )
+    except ValueError as exc:
+        console.print(f"[bold red]Invalid registry query:[/bold red] {exc}")
+        raise typer.Exit(code=2) from exc
     results = ModelCapabilityCatalog(_registry_store()).search(query)
     table = Table(title="Model Capability Catalog")
     for column in (
@@ -564,6 +609,8 @@ def cmd_registry_search(
         "modalities",
         "max_context",
         "available_quants",
+        "registered_quants",
+        "match_scope",
         "min_estimated_vram_mb",
         "min_measured_vram_mb",
         "matching_artifacts",
@@ -577,6 +624,8 @@ def cmd_registry_search(
             json.dumps(item["modalities"]),
             str(item["max_context"]),
             json.dumps(item["available_quants"]),
+            json.dumps(item["registered_quants"]),
+            str(item["match_scope"]),
             str(item["min_estimated_vram_mb"] or "unknown"),
             str(item["min_measured_vram_mb"] or "unknown"),
             json.dumps(item["matching_artifacts"]),
