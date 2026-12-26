@@ -274,7 +274,7 @@ def test_corpus_preserves_external_bytes_and_synthetic_is_content_addressed(
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     source = tmp_path / "external.txt"
-    content = "calibration corpus\r\nUnicode: café\n".encode("utf-8")
+    content = "calibration corpus\r\nUnicode: café\n".encode()
     source.write_bytes(content)
     captured = prepare_calibration_corpus(model_dir, external_corpus_path=source)
     assert captured.source == "external"
