@@ -5,6 +5,9 @@ from gguf_mlops_factory.core.config import settings
 from gguf_mlops_factory.core.exceptions import ResourceConstraintError
 
 
+pytestmark = pytest.mark.hardware
+
+
 def test_real_gpu_telemetry() -> None:
     adapter = SystemTelemetryAdapter()
     gpu = adapter.get_gpu_info()

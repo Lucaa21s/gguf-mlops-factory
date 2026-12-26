@@ -27,10 +27,17 @@ Fábrica MLOps nativa em **Windows 11 + CUDA (`sm_86`)** alinhada ao **`ggml-org
    uv sync
    ```
 
-3. Valide o gate completo de qualidade (`ruff`, `mypy --strict` e `pytest` — `65 passed`):
+3. Valide o gate portátil de qualidade (sem GPU NVIDIA ou CIM do Windows):
    ```powershell
-   uv run poe check
+   uv sync --locked --group dev
+   uv run --no-sync poe check-portable
    ```
+
+4. Em um host Windows com CUDA e os requisitos de hardware acima, execute os testes reais:
+   ```powershell
+   uv run --no-sync poe check-hardware
+   ```
+   Use `uv run --no-sync poe check` para executar o gate completo, incluindo os testes de hardware. A CI executa apenas o gate portátil em Linux e Windows; isso não certifica uma execução de conversão ou quantização com GPU.
 
 ---
 
@@ -108,8 +115,8 @@ Opções úteis:
 - `src/gguf_mlops_factory/registry/`: Registry SQLite em WAL (`store.py`), catálogo de capacidades (`catalog.py`) e ingestão/migração (`ingestion.py`).
 - `src/gguf_mlops_factory/api/`: Control plane HTTP stdlib (`server.py`) com limite de payload/autenticação e gerenciador assíncrono limitado/cancelável (`jobs.py`).
 - `src/gguf_mlops_factory/evolution/`: Benchmark empírico (`llama-bench`) e destilação automática de lições para `evals/pending_rules.md`, `AGENTS.md` e `.github/skills/`.
-- `.github/workflows/ci.yml`: Gate de CI (`ruff check .`, `mypy src tests` e `pytest -m "not hardware"`).
-- `tests/`: Suíte de testes reais, unitários, segurança e confiabilidade (`pytest` — `65 passed`).
+- `.github/workflows/ci.yml`: Gate de CI portátil em Linux e Windows, com lockfile validado, lint, tipagem e testes sem hardware específico.
+- `tests/`: Suíte de testes unitários, integração, segurança e confiabilidade; testes de hardware real são marcados com `hardware`.
 
 
 ## Registry SQLite e Model Capability Catalog

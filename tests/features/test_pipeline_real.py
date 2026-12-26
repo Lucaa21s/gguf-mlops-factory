@@ -10,6 +10,7 @@ from gguf_mlops_factory.features.preflight import run_preflight
 from gguf_mlops_factory.features.publisher import package_and_publish
 
 
+@pytest.mark.hardware
 def test_preflight_real() -> None:
     report = run_preflight(enforce_ram_guard=False)
     assert report.toolchain_ready is True

@@ -5,9 +5,18 @@ on:
     branches: ["main"]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,13 +28,13 @@ jobs:
         run: uv python install 3.13
 
       - name: Sync dependencies
-        run: uv sync --frozen
+        run: uv sync --locked --group dev --python 3.13
 
       - name: Lint (ruff)
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Type check (mypy --strict)
-        run: uv run mypy src tests
+        run: uv run --no-sync mypy src tests
 
-      - name: Unit tests (pytest)
-        run: uv run pytest -m "not hardware"
+      - name: Portable tests (pytest)
+        run: uv run --no-sync pytest --strict-markers -m "not hardware"
