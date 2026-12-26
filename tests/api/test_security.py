@@ -286,21 +286,29 @@ def test_readiness_registry_failure_and_no_exception_leak(tmp_path: Path) -> Non
 
 
 def test_connection_capacity_rejects_before_thread_creation(tmp_path: Path) -> None:
-    with _running(tmp_path, JobManager(runner=_runner), max_connections=1) as server:
-        with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as sock:
-            # A partial request occupies the only handler, with no job submitted.
-            sock.sendall(b"GET /health HTTP/1.0\r\n")
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                if not server._slots.acquire(blocking=False):
-                    break
-                server._slots.release()
-                time.sleep(0.01)
-            with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as other:
-                assert b"503" in other.recv(4096).split(b"\r\n", 1)[0]
-            assert server.metrics()["http"]["connection_rejections"] == 1
-            sock.sendall(b"\r\n")
-            assert b"200" in sock.recv(4096).split(b"\r\n", 1)[0]
+    with (
+        _running(tmp_path, JobManager(runner=_runner), max_connections=1) as server,
+        socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as sock,
+    ):
+        # A partial request occupies the only handler, with no job submitted.
+        sock.sendall(b"GET /health HTTP/1.0\r\n")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if not server._slots.acquire(blocking=False):
+                break
+            server._slots.release()
+            time.sleep(0.01)
+        else:
+            pytest.fail("The handler did not acquire its connection slot.")
+        with (
+            socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as other,
+            other.makefile("rb") as response,
+        ):
+            assert b"503" in response.readline()
+        assert server.metrics()["http"]["connection_rejections"] == 1
+        sock.sendall(b"\r\n")
+        with sock.makefile("rb") as response:
+            assert b"200" in response.readline()
 
 
 def test_secrets_are_not_in_settings_repr() -> None:
