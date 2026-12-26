@@ -176,6 +176,8 @@ class HfHubAdapter:
                 token=settings.HF_TOKEN,
             )
             info = self.api.model_info(repo_id=repo_id, revision="main", files_metadata=True)
+            if not isinstance(info.sha, str):
+                raise AdapterError("Hugging Face did not return a parent commit SHA.")
             parent = validate_commit_sha(info.sha, label="Hub parent commit")
             if self._verify_remote_release(bundle_dir, repo_id, parent, prefix, info.siblings):
                 return f"https://huggingface.co/{repo_id}/tree/{parent}/{prefix.rstrip('/')}"
